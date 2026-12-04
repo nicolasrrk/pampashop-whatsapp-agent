@@ -16,6 +16,7 @@ operacion que scripts/bandeja.py, con los mismos pasos y en el mismo orden.
 import json
 import logging
 import os
+import uuid
 from datetime import date, datetime
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
@@ -449,6 +450,83 @@ async def accion_tendencias(request: Request, cuerpo: dict = Body(default={})):
         raise HTTPException(status_code=400, detail=f"La guia no puede pasar de {MAX_TENDENCIAS} caracteres")
     await guardar_config(CLAVE_TENDENCIAS, texto)
     logger.info("Guia de tendencias actualizada desde el panel")
+    return {"ok": True}
+
+
+@router.get("/datos/novedades")
+async def datos_novedades(request: Request):
+    """Las novedades cargadas, con si el bot las esta usando hoy o no (vencida o pausada)."""
+    _verificar(request)
+    from agent.brain import MAX_NOVEDADES, hoy_argentina, novedad_vigente, obtener_novedades
+
+    hoy = hoy_argentina()
+    novedades = await obtener_novedades()
+    return {
+        "novedades": [{**n, "vigente": novedad_vigente(n, hoy)} for n in novedades],
+        "hoy": hoy.isoformat(),
+        "maximo": MAX_NOVEDADES,
+    }
+
+
+async def _guardar_novedades(novedades: list[dict]) -> None:
+    from agent.brain import CLAVE_NOVEDADES
+
+    await guardar_config(CLAVE_NOVEDADES, json.dumps(novedades, ensure_ascii=False))
+
+
+@router.post("/accion/novedad")
+async def accion_novedad(request: Request, cuerpo: dict = Body(default={})):
+    """Crea una novedad, o la edita si viene con id. El bot la usa desde el proximo mensaje."""
+    _verificar(request)
+    from agent.brain import MAX_DETALLE_NOVEDAD, MAX_NOVEDADES, MAX_TITULO_NOVEDAD, obtener_novedades
+
+    titulo = str(cuerpo.get("titulo") or "").strip()
+    detalle = str(cuerpo.get("detalle") or "").strip()
+    hasta = str(cuerpo.get("hasta") or "").strip()
+    activa = bool(cuerpo.get("activa", True))
+    if not titulo:
+        raise HTTPException(status_code=400, detail="Poné un título para la novedad")
+    if len(titulo) > MAX_TITULO_NOVEDAD:
+        raise HTTPException(status_code=400, detail=f"El título no puede pasar de {MAX_TITULO_NOVEDAD} caracteres")
+    if len(detalle) > MAX_DETALLE_NOVEDAD:
+        raise HTTPException(status_code=400, detail=f"El detalle no puede pasar de {MAX_DETALLE_NOVEDAD} caracteres")
+    if hasta:
+        try:
+            date.fromisoformat(hasta)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="La fecha 'vigente hasta' no es válida")
+
+    novedades = await obtener_novedades()
+    novedad_id = str(cuerpo.get("id") or "").strip()
+    datos = {"titulo": titulo, "detalle": detalle, "hasta": hasta, "activa": activa}
+    if novedad_id:
+        existente = next((n for n in novedades if n.get("id") == novedad_id), None)
+        if existente is None:
+            raise HTTPException(status_code=404, detail="Esa novedad ya no existe")
+        existente.update(datos)
+        logger.info(f"Novedad editada desde el panel: {titulo}")
+    else:
+        if len(novedades) >= MAX_NOVEDADES:
+            raise HTTPException(
+                status_code=400, detail=f"Ya hay {MAX_NOVEDADES} novedades: borrá las viejas antes de sumar otra"
+            )
+        novedades.insert(0, {"id": uuid.uuid4().hex[:12], **datos, "creada_en": datetime.now().isoformat(timespec="seconds")})
+        logger.info(f"Novedad agregada desde el panel: {titulo}")
+    await _guardar_novedades(novedades)
+    return {"ok": True}
+
+
+@router.post("/accion/novedad/{novedad_id}/borrar")
+async def accion_novedad_borrar(novedad_id: str, request: Request):
+    _verificar(request)
+    from agent.brain import obtener_novedades
+
+    novedades = await obtener_novedades()
+    restantes = [n for n in novedades if n.get("id") != novedad_id]
+    if len(restantes) == len(novedades):
+        raise HTTPException(status_code=404, detail="Esa novedad ya no existe")
+    await _guardar_novedades(restantes)
+    logger.info("Novedad borrada desde el panel")
     return {"ok": True}
 
 
@@ -888,6 +966,27 @@ PAGINA = """<!doctype html>
   .seg-estado.enviado, .seg-estado.borrador { background:var(--azul); color:#fff; }
   .ejemplo-card .borrar { margin-top:10px; background:none; border:1px solid var(--borde); color:var(--alerta);
     border-radius:8px; padding:5px 11px; font-size:12px; font-weight:600; cursor:pointer; font-family:inherit; }
+  .novedad-form { background:var(--panel); border:1px solid var(--borde); border-radius:14px;
+    padding:14px 16px; margin-bottom:18px; box-shadow:var(--sombra); display:flex; flex-direction:column; gap:10px; }
+  .novedad-form label { font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:.5px;
+    color:var(--tenue); display:flex; flex-direction:column; gap:4px; }
+  .novedad-form input, .novedad-form textarea { border:1px solid var(--borde); border-radius:9px;
+    padding:9px 11px; font:14px/1.5 inherit; font-family:inherit; background:var(--app); color:var(--texto);
+    text-transform:none; letter-spacing:0; font-weight:400; }
+  .novedad-form textarea { min-height:90px; resize:vertical; }
+  .novedad-form input:focus, .novedad-form textarea:focus { outline:none; border-color:var(--azul); }
+  .novedad-form .fila { display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; }
+  .novedad-form .fila label { flex:0 0 auto; }
+  .novedad-form .prompt-acciones { margin-top:0; }
+  .novedad-card.apagada { opacity:.6; }
+  .novedad-card .titulo { font-weight:700; font-size:14.5px; margin-bottom:4px; }
+  .novedad-card .meta { font-size:12px; color:var(--suave); margin-bottom:8px; }
+  .novedad-card .acciones-nov { display:flex; gap:7px; flex-wrap:wrap; }
+  .novedad-card .acciones-nov button { margin-top:10px; background:none; border:1px solid var(--borde);
+    color:var(--texto); border-radius:8px; padding:5px 11px; font-size:12px; font-weight:600; cursor:pointer;
+    font-family:inherit; }
+  .novedad-card .acciones-nov button.borrar { color:var(--alerta); }
+  .seg-estado.vigente { background:var(--verde-bg); color:var(--verde); }
   .restaurar-prompt { background:var(--app); color:var(--suave); border:1px solid var(--borde) !important; }
 
   .aviso { position:fixed; top:16px; right:16px; padding:10px 16px; border-radius:12px;
@@ -931,6 +1030,7 @@ PAGINA = """<!doctype html>
     <nav class="sidebar-nav" id="navLateral">
       <button class="nav-btn activa" data-vista="chats">💬 <span class="txt">Conversaciones</span></button>
       <button class="nav-btn" data-vista="borradores">📝 <span class="txt">Por aprobar</span><span class="globo" id="globo" style="display:none">0</span></button>
+      <button class="nav-btn" data-vista="novedades">📣 <span class="txt">Novedades</span></button>
       <button class="nav-btn" data-vista="prompt">⚙️ <span class="txt">Prompt</span></button>
       <button class="nav-btn" data-vista="ejemplos">⭐ <span class="txt">Ejemplos</span></button>
       <button class="nav-btn" data-vista="tendencias">👗 <span class="txt">Tendencias</span></button>
@@ -1020,6 +1120,38 @@ PAGINA = """<!doctype html>
     <div id="listaEjemplos"><p class="vacio">Cargando…</p></div>
   </div>
 
+  <div class="vista-ejemplos" id="vistaNovedades">
+    <div class="prompt-header">
+      <h2>Novedades</h2>
+      <span class="prompt-pill mostrar" id="contadorNovedades"></span>
+    </div>
+    <p class="prompt-ayuda">
+      Eventos, promos, horarios especiales y avisos del momento (por ejemplo, la Noche de las Peatonales).
+      El bot las usa desde el próximo mensaje: responde con esta información y la menciona cuando viene al caso.
+      Escribí todos los datos que necesita saber (fecha, horario, descuento, qué incluye), porque no inventa
+      lo que no está acá. Con <b>vigente hasta</b>, pasada esa fecha el bot la deja de usar solo.
+    </p>
+    <form class="novedad-form" id="formNovedad" onsubmit="guardarNovedad(event)">
+      <input type="hidden" id="novId">
+      <label>Título
+        <input id="novTitulo" maxlength="120" placeholder="Ej: Noche de las Peatonales — jueves 10/12" required>
+      </label>
+      <label>Detalle (lo que el bot tiene que saber)
+        <textarea id="novDetalle" maxlength="2000" placeholder="Ej: El local abre hasta las 23 h. 20% off en toda la tienda pagando en efectivo o transferencia, solo en el local. En la web no aplica."></textarea>
+      </label>
+      <div class="fila">
+        <label>Vigente hasta (opcional)
+          <input type="date" id="novHasta">
+        </label>
+        <div class="prompt-acciones">
+          <button type="submit" class="guardar-prompt" id="btnGuardarNovedad">Agregar novedad</button>
+          <button type="button" class="restaurar-prompt" id="btnCancelarNovedad" style="display:none" onclick="limpiarFormNovedad()">Cancelar edición</button>
+        </div>
+      </div>
+    </form>
+    <div id="listaNovedades"><p class="vacio">Cargando…</p></div>
+  </div>
+
   <div class="vista-prompt" id="vistaTendencias">
     <div class="prompt-header">
       <h2>Guía de estilo y tendencias</h2>
@@ -1079,6 +1211,7 @@ const vistaPrompt = $("vistaPrompt"), textoPrompt = $("textoPrompt"), pillPerson
 const btnGuardarPrompt = $("btnGuardarPrompt"), btnRestaurarPrompt = $("btnRestaurarPrompt");
 const vistaEjemplos = $("vistaEjemplos"), listaEjemplos = $("listaEjemplos"), contadorEjemplos = $("contadorEjemplos");
 const vistaTendencias = $("vistaTendencias"), textoTendencias = $("textoTendencias"), contadorTendencias = $("contadorTendencias");
+const vistaNovedades = $("vistaNovedades"), listaNovedades = $("listaNovedades"), contadorNovedades = $("contadorNovedades");
 const vistaSeguimientos = $("vistaSeguimientos"), listaSeguimientos = $("listaSeguimientos"), btnSeguimientos = $("btnSeguimientos");
 
 let vista = "chats";        // chats | borradores | prompt | conversacion
@@ -1349,6 +1482,120 @@ async function guardarTendencias() {
     aviso(e.message, "error");
   } finally {
     btn.disabled = false;
+  }
+}
+
+let novedadesCache = [];
+
+function fechaCorta(iso) {
+  const [a, m, d] = iso.split("-");
+  return d + "/" + m + "/" + a;
+}
+
+async function cargarNovedades() {
+  try {
+    const d = await pedir("/panel/datos/novedades");
+    novedadesCache = d.novedades;
+    const vigentes = d.novedades.filter(n => n.vigente).length;
+    contadorNovedades.textContent = vigentes + (vigentes === 1 ? " activa" : " activas");
+    $("novHasta").min = d.hoy;
+    listaNovedades.innerHTML = d.novedades.length
+      ? d.novedades.map(n => {
+          const estado = n.vigente ? '<span class="seg-estado vigente">La usa el bot</span>'
+            : n.activa === false ? '<span class="seg-estado">Pausada</span>'
+            : '<span class="seg-estado">Vencida</span>';
+          const id = escapar(n.id);
+          return `
+        <div class="ejemplo-card novedad-card${n.vigente ? "" : " apagada"}">
+          <div class="titulo">${escapar(n.titulo)} ${estado}</div>
+          <div class="meta">${n.hasta ? "Vigente hasta el " + fechaCorta(n.hasta) : "Sin fecha de fin"}</div>
+          ${n.detalle ? '<div class="respuesta">' + escapar(n.detalle) + "</div>" : ""}
+          <div class="acciones-nov">
+            <button type="button" onclick="editarNovedad('${id}')">Editar</button>
+            <button type="button" onclick="alternarNovedad('${id}')">${n.activa === false ? "Reactivar" : "Pausar"}</button>
+            <button type="button" class="borrar" onclick="borrarNovedad('${id}')">Borrar</button>
+          </div>
+        </div>`;
+        }).join("")
+      : '<p class="vacio"><span class="icono">&#128227;</span>Todavía no hay novedades cargadas.</p>';
+  } catch (e) {
+    listaNovedades.innerHTML = '<p class="vacio">' + escapar(e.message) + "</p>";
+  }
+}
+
+function limpiarFormNovedad() {
+  $("formNovedad").reset();
+  $("novId").value = "";
+  $("btnGuardarNovedad").textContent = "Agregar novedad";
+  $("btnCancelarNovedad").style.display = "none";
+}
+
+function editarNovedad(id) {
+  const n = novedadesCache.find(x => x.id === id);
+  if (!n) return;
+  $("novId").value = n.id;
+  $("novTitulo").value = n.titulo || "";
+  $("novDetalle").value = n.detalle || "";
+  $("novHasta").value = n.hasta || "";
+  $("btnGuardarNovedad").textContent = "Guardar cambios";
+  $("btnCancelarNovedad").style.display = "";
+  vistaNovedades.scrollTop = 0;
+  $("novTitulo").focus();
+}
+
+async function enviarNovedad(datos) {
+  await pedir("/panel/accion/novedad", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(datos),
+  });
+}
+
+async function guardarNovedad(ev) {
+  ev.preventDefault();
+  const id = $("novId").value;
+  const previa = novedadesCache.find(x => x.id === id);
+  const btn = $("btnGuardarNovedad");
+  btn.disabled = true;
+  try {
+    await enviarNovedad({
+      id,
+      titulo: $("novTitulo").value.trim(),
+      detalle: $("novDetalle").value.trim(),
+      hasta: $("novHasta").value,
+      activa: previa ? previa.activa !== false : true,
+    });
+    aviso(id ? "Novedad actualizada — ya la usa el bot" : "Novedad agregada — ya la usa el bot");
+    limpiarFormNovedad();
+    cargarNovedades();
+  } catch (e) {
+    aviso(e.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function alternarNovedad(id) {
+  const n = novedadesCache.find(x => x.id === id);
+  if (!n) return;
+  try {
+    await enviarNovedad({ ...n, activa: n.activa === false });
+    aviso(n.activa === false ? "Novedad reactivada" : "Novedad pausada — el bot deja de usarla");
+    cargarNovedades();
+  } catch (e) {
+    aviso(e.message, "error");
+  }
+}
+
+async function borrarNovedad(id) {
+  if (!confirm("¿Borrar esta novedad? El bot deja de usarla.")) return;
+  try {
+    await pedir("/panel/accion/novedad/" + encodeURIComponent(id) + "/borrar", { method: "POST" });
+    if ($("novId").value === id) limpiarFormNovedad();
+    aviso("Novedad borrada");
+    cargarNovedades();
+  } catch (e) {
+    aviso(e.message, "error");
   }
 }
 
@@ -1643,12 +1890,13 @@ navLateral.addEventListener("click", (e) => {
   navLateral.querySelectorAll(".nav-btn[data-vista]").forEach(b => b.classList.remove("activa"));
   boton.classList.add("activa");
   vista = boton.dataset.vista;
-  app.classList.toggle("vista-secundaria", vista === "borradores" || vista === "prompt" || vista === "ejemplos" || vista === "seguimientos" || vista === "tendencias");
+  app.classList.toggle("vista-secundaria", vista === "borradores" || vista === "prompt" || vista === "ejemplos" || vista === "seguimientos" || vista === "tendencias" || vista === "novedades");
   if (vista !== "conversacion") cerrarChat();
   if (vista === "prompt" && !promptCargado) cargarPrompt().catch(e => aviso(e.message, "error"));
   if (vista === "ejemplos") cargarEjemplos();
   if (vista === "seguimientos") cargarSeguimientos();
   if (vista === "tendencias") cargarTendencias();
+  if (vista === "novedades") cargarNovedades();
   refrescar();
 });
 
@@ -1668,6 +1916,7 @@ async function refrescar(forzarAbajo) {
       vistaEjemplos.style.display = "none";
       vistaSeguimientos.style.display = "none";
       vistaTendencias.style.display = "none";
+      vistaNovedades.style.display = "none";
       const bs = await pedir("/panel/datos/borradores");
       globo.textContent = bs.length; globo.style.display = bs.length ? "inline-block" : "none";
       const firma = JSON.stringify(bs.map(b => b.id));
@@ -1683,6 +1932,7 @@ async function refrescar(forzarAbajo) {
       vistaEjemplos.style.display = "none";
       vistaSeguimientos.style.display = "none";
       vistaTendencias.style.display = "none";
+      vistaNovedades.style.display = "none";
       vistaPrompt.style.display = "flex";
       return;
     }
@@ -1694,6 +1944,7 @@ async function refrescar(forzarAbajo) {
       vistaPrompt.style.display = "none";
       vistaSeguimientos.style.display = "none";
       vistaTendencias.style.display = "none";
+      vistaNovedades.style.display = "none";
       vistaEjemplos.style.display = "flex";
       return;
     }
@@ -1705,6 +1956,7 @@ async function refrescar(forzarAbajo) {
       vistaPrompt.style.display = "none";
       vistaEjemplos.style.display = "none";
       vistaTendencias.style.display = "none";
+      vistaNovedades.style.display = "none";
       vistaSeguimientos.style.display = "flex";
       return;
     }
@@ -1717,6 +1969,19 @@ async function refrescar(forzarAbajo) {
       vistaEjemplos.style.display = "none";
       vistaSeguimientos.style.display = "none";
       vistaTendencias.style.display = "flex";
+      vistaNovedades.style.display = "none";
+      return;
+    }
+
+    if (vista === "novedades") {
+      // Como los ejemplos: se carga al entrar y despues de cada cambio (no pisa el formulario).
+      panelPrincipal.style.display = "none";
+      vistaBorradores.style.display = "none";
+      vistaPrompt.style.display = "none";
+      vistaEjemplos.style.display = "none";
+      vistaSeguimientos.style.display = "none";
+      vistaTendencias.style.display = "none";
+      vistaNovedades.style.display = "flex";
       return;
     }
 
@@ -1726,6 +1991,7 @@ async function refrescar(forzarAbajo) {
     vistaEjemplos.style.display = "none";
     vistaSeguimientos.style.display = "none";
     vistaTendencias.style.display = "none";
+    vistaNovedades.style.display = "none";
 
     // La lista de chats se mantiene al dia siempre: en desktop queda visible al
     // lado del hilo, y en mobile es la pantalla de cuando no hay chat abierto.

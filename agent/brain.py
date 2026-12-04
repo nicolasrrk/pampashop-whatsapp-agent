@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+from datetime import date, datetime, timedelta, timezone
 
 import anthropic
 import yaml
@@ -394,6 +395,99 @@ async def _bloque_tendencias() -> str:
     )
 
 
+# ── Novedades ─────────────────────────────────────────────────────────────────
+# Eventos, promos y avisos del momento (ej. "Noche de las Peatonales") que el equipo
+# carga desde el panel. Se guardan como una lista JSON en la tabla de configuracion:
+# [{"id", "titulo", "detalle", "hasta": "AAAA-MM-DD" | "", "activa": bool}].
+# Al bot le llegan solo las activas y vigentes; pasada la fecha "hasta" deja de
+# mencionarlas solo, sin que nadie tenga que acordarse de borrarlas.
+
+CLAVE_NOVEDADES = "novedades"
+MAX_NOVEDADES = 30
+MAX_TITULO_NOVEDAD = 120
+MAX_DETALLE_NOVEDAD = 2000
+ZONA_ARGENTINA = timezone(timedelta(hours=-3))  # Argentina no tiene horario de verano
+
+_DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+_MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+          "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def hoy_argentina() -> date:
+    return datetime.now(ZONA_ARGENTINA).date()
+
+
+def fecha_legible(d: date) -> str:
+    """'jueves 10 de diciembre de 2026', para que el bot hable de fechas sin errarle al dia."""
+    return f"{_DIAS[d.weekday()]} {d.day} de {_MESES[d.month - 1]} de {d.year}"
+
+
+def novedad_vigente(novedad: dict, hoy: date | None = None) -> bool:
+    """Activa y sin fecha de fin, o con fecha de fin de hoy en adelante."""
+    if not novedad.get("activa", True):
+        return False
+    hasta = novedad.get("hasta") or ""
+    if not hasta:
+        return True
+    try:
+        return date.fromisoformat(hasta) >= (hoy or hoy_argentina())
+    except ValueError:
+        return True  # fecha rota: mejor mostrarla que perderla en silencio
+
+
+async def obtener_novedades() -> list[dict]:
+    """Todas las novedades guardadas (vigentes o no). Lista vacia si no hay o si el JSON esta roto."""
+    guardado = await obtener_config(CLAVE_NOVEDADES)
+    if not guardado:
+        return []
+    try:
+        datos = json.loads(guardado)
+    except json.JSONDecodeError:
+        logger.warning("El JSON de novedades esta roto; se ignora")
+        return []
+    return [n for n in datos if isinstance(n, dict)] if isinstance(datos, list) else []
+
+
+async def _bloque_novedades() -> str:
+    """
+    La fecha de hoy y las novedades vigentes, para el system prompt. La fecha va siempre:
+    sin ella el bot no puede decir "este viernes" ni saber si algo ya paso.
+    """
+    hoy = hoy_argentina()
+    bloque = f"\n\n## Fecha de hoy\nHoy es {fecha_legible(hoy)} (hora de Argentina)."
+    try:
+        vigentes = [n for n in await obtener_novedades() if novedad_vigente(n, hoy)]
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"No se pudieron leer las novedades: {e}")
+        return bloque
+    if not vigentes:
+        return bloque
+
+    partes = [
+        bloque,
+        "\n\n## Novedades de PAMPA SHOP\n"
+        "Las carga el equipo y son información vigente y confiable: eventos, promociones, "
+        "horarios especiales y avisos del momento. Usalas para responder cuando el cliente "
+        "pregunte por eso, y mencionalas vos cuando vengan al caso (por ejemplo si pregunta por "
+        "horarios, descuentos o si conviene venir al local), con naturalidad y sin repetirlas en "
+        "cada mensaje. No agregues datos que no estén escritos acá: si el cliente pregunta algo "
+        "de una novedad que no figura, decile que lo consultás con el equipo. Precios y stock "
+        "siempre salen de las herramientas, y si algo choca con tus reglas de arriba, mandan las reglas.",
+    ]
+    for n in vigentes:
+        titulo = str(n.get("titulo", "")).strip()[:MAX_TITULO_NOVEDAD]
+        detalle = str(n.get("detalle", "")).strip()[:MAX_DETALLE_NOVEDAD]
+        linea = f"\n### {titulo}" if titulo else "\n###"
+        hasta = n.get("hasta") or ""
+        if hasta:
+            try:
+                linea += f" (vigente hasta el {fecha_legible(date.fromisoformat(hasta))})"
+            except ValueError:
+                pass
+        partes.append(linea + ("\n" + detalle if detalle else ""))
+    return "\n".join(partes)
+
+
 async def obtener_system_prompt_activo() -> str:
     """
     El system prompt que se usa de verdad: el override guardado desde el panel si
@@ -627,7 +721,12 @@ async def generar_respuesta(
     if not imagen and (not mensaje or len(mensaje.strip()) < 2):
         return obtener_mensaje_fallback(), False, None, []
 
-    system_prompt = await obtener_system_prompt_activo() + await _bloque_tendencias() + await _bloque_ejemplos()
+    system_prompt = (
+        await obtener_system_prompt_activo()
+        + await _bloque_novedades()
+        + await _bloque_tendencias()
+        + await _bloque_ejemplos()
+    )
     mensajes: list[dict] = [{"role": m["role"], "content": m["content"]} for m in historial]
 
     contenido_usuario: list[dict] = []
