@@ -200,7 +200,7 @@ Charla:
 def _transcribir(charla: list) -> str:
     lineas = []
     for m in charla:
-        quien = "Cliente" if m.role == "user" else ("Equipo" if m.remitente == "humano" else "PAMPA")
+        quien = "Cliente" if m.role == "user" else ("Equipo" if m.remitente == "humano" else "Pampi")
         lineas.append(f"{quien}: {(m.content or '').strip()[:1200]}")
     return "\n".join(lineas)
 

@@ -25,7 +25,7 @@ def _fecha(iso: str) -> str:
 def texto_resumen(r: dict) -> str:
     """El resumen en una frase, listo para pegar en un Word, un mail o un WhatsApp."""
     texto = (
-        f"Resumen semanal de PAMPA, del {_fecha(r['desde'])} al {_fecha(r['hasta'])}: "
+        f"Resumen semanal de Pampi, del {_fecha(r['desde'])} al {_fecha(r['hasta'])}: "
         f"escribieron {r['personas_que_escribieron']} personas. La IA atendió a "
         f"{r['atendidas_por_ia']} y se derivaron {r['derivadas_a_persona']} a una persona del "
         f"equipo ({r['porcentaje_derivadas']:.1f}% de derivación). "
@@ -43,7 +43,7 @@ def resumen_a_xlsx(r: dict) -> bytes:
     # ── Hoja 1: resumen ──────────────────────────────────────────────────────
     hoja = libro.active
     hoja.title = "Resumen"
-    hoja["A1"] = "PAMPA — Resumen semanal"
+    hoja["A1"] = "Pampi — Resumen semanal"
     hoja["A1"].font = Font(bold=True, size=16, color=_AZUL)
     hoja["A2"] = f"Semana del {_fecha(r['desde'])} al {_fecha(r['hasta'])} (lunes a domingo, hora de Argentina)"
     hoja["A2"].font = Font(color="8A8D99")

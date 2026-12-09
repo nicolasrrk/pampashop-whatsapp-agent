@@ -672,7 +672,7 @@ PAGINA = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PAMPA</title>
+<title>Pampi</title>
 <script>
 (function () {
   var oscuroDelSistema = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -1175,7 +1175,7 @@ PAGINA = """<!doctype html>
       <span class="prompt-pill" id="pillPersonalizado">Personalizado</span>
     </div>
     <p class="prompt-ayuda">
-      Esto es lo que le dice a PAMPA quién es, cómo hablar y qué reglas seguir. Se aplica
+      Esto es lo que le dice a Pampi quién es, cómo hablar y qué reglas seguir. Se aplica
       al instante a partir del próximo mensaje — no hace falta reiniciar nada. Escribí
       con cuidado: un cambio acá afecta TODAS las conversaciones nuevas.
     </p>
@@ -1431,7 +1431,7 @@ function pintarConversacion(msgs, alFinal) {
   hiloMensajes.innerHTML = msgs.length
     ? msgs.map((m, i) => {
         const tipo = m.remitente === "humano" ? "humano" : (m.role === "user" ? "cliente" : "bot");
-        const etiqueta = tipo === "cliente" ? "Cliente" : (tipo === "humano" ? "Equipo" : "PAMPA (IA)");
+        const etiqueta = tipo === "cliente" ? "Cliente" : (tipo === "humano" ? "Equipo" : "Pampi (IA)");
         const esNuevo = alFinal && i >= msgs.length - 1;
         let cuerpo = escapar(m.content);
         if (m.imagen_id != null) {
@@ -2043,7 +2043,7 @@ DASHBOARD_PAGINA = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PAMPA — Métricas</title>
+<title>Pampi — Métricas</title>
 <script>
 (function () {
   var oscuroDelSistema = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -2193,7 +2193,7 @@ DASHBOARD_PAGINA = """<!doctype html>
   <div class="barra">
     <a class="volver" href="/panel" title="Volver a chats">&larr;</a>
     <div class="titulos">
-      <h1><b>PAMPA</b> — Panel de control</h1>
+      <h1><b>Pampi</b> — Panel de control</h1>
       <p>Pampa Shop · métricas en vivo</p>
     </div>
     <button class="btn-tema" id="btnTema" type="button" data-tema-btn onclick="alternarTema()">&#127769; <span class="txt">Modo oscuro</span></button>
