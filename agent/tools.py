@@ -15,9 +15,12 @@ read_customers, read_content) — el agente nunca modifica nada en Tienda Nube.
 
 import asyncio
 import base64
+import html
+import json
 import logging
 import os
 import re
+import time
 
 import httpx
 import yaml
@@ -239,7 +242,9 @@ async def buscar_productos_tienda_nube(consulta: str, color: str | None = None, 
     return (
         "\n".join(lineas)
         + "\n(Colores y stock segun el catalogo guardado, que se actualiza cada pocos minutos: "
-        "antes de asegurar stock o talle, confirmalo con obtener_detalle_producto.)"
+        "antes de asegurar stock o talle, confirmalo con obtener_detalle_producto. Los precios de "
+        "esta lista son de LISTA: puede haber una promo vigente. Antes de decirle un precio al "
+        "cliente, confirmalo con obtener_detalle_producto, que trae el precio final con descuento.)"
         + nota
     )
 
@@ -545,6 +550,64 @@ async def comparar_con_fotos_del_catalogo(consultas: list[str]) -> list[dict] | 
     return bloques
 
 
+# ── Precios con las promociones de la tienda ────────────────────────────────
+# Las promociones que se cargan en el administrador (ej. "10% OFF") no aparecen en la API:
+# el precio de la variante sigue siendo el de lista, y la API de promociones solo devuelve
+# las que creo la propia app. La pagina publica del producto, en cambio, trae en
+# data-variants el precio final que ve el cliente (price_number), el de lista
+# (compare_at_price_number) y el porcentaje (discount_percentage_number). Se lee de ahi.
+_CACHE_PRECIOS: dict[str, tuple[float, dict]] = {}
+_DURACION_CACHE_PRECIOS = 10 * 60
+
+
+def _precios_de_la_pagina(pagina: str, product_id: str) -> dict:
+    """{id de variante: {"precio", "antes", "descuento"}} del producto, sacado del HTML."""
+    salida: dict = {}
+    for crudo in re.findall(r'data-variants="([^"]*)"', pagina):
+        try:
+            variantes = json.loads(html.unescape(crudo))
+        except ValueError:
+            continue
+        for v in variantes if isinstance(variantes, list) else []:
+            if str(v.get("product_id")) != str(product_id) or v.get("id") is None:
+                continue
+            precio = v.get("price_number")
+            if precio is None:
+                continue
+            salida[str(v["id"])] = {
+                "precio": float(precio),
+                "antes": float(v["compare_at_price_number"]) if v.get("compare_at_price_number") else None,
+                "descuento": v.get("discount_percentage_number"),
+            }
+        if salida:
+            break  # el primero es el producto de la pagina; los demas son relacionados
+    return salida
+
+
+async def precios_publicos(url_publica: str, product_id: str) -> dict:
+    """Precios con promo de cada variante segun la web (cache de 10 min). {} si no se pudo."""
+    if not url_publica:
+        return {}
+    guardado = _CACHE_PRECIOS.get(str(product_id))
+    if guardado and time.monotonic() - guardado[0] < _DURACION_CACHE_PRECIOS:
+        return guardado[1]
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as cliente:
+            r = await cliente.get(url_publica, headers={"User-Agent": _USER_AGENT})
+        precios = _precios_de_la_pagina(r.text, product_id) if r.status_code == 200 else {}
+    except httpx.HTTPError as e:
+        logger.warning(f"No se pudo leer la pagina publica de {product_id} para ver promos: {e}")
+        precios = {}
+    if precios:
+        _CACHE_PRECIOS[str(product_id)] = (time.monotonic(), precios)
+    return precios
+
+
+def _pesos(valor: float) -> str:
+    # Sin redondear para arriba: la web muestra $107.989,60 y el bot tiene que decir $107.989.
+    return f"${int(valor):,}".replace(",", ".")
+
+
 async def obtener_detalle_producto(product_id: str) -> str:
     """
     Trae el detalle completo de UN producto: descripcion (con altura de taco/base y
@@ -583,6 +646,15 @@ async def obtener_detalle_producto(product_id: str) -> str:
     if url_publica:
         partes.append(f"Link: {url_publica}")
 
+    precios_web = await precios_publicos(url_publica, p.get("id") or product_id)
+    if precios_web:
+        partes.append(
+            "Precios: los de la web, con las promociones vigentes ya aplicadas. Si una variante "
+            "tiene descuento, decí el precio final y mencioná el descuento (\"antes $X\")."
+        )
+    else:
+        partes.append("Precios: de lista (no se pudo ver si hay promociones vigentes en la web).")
+
     partes.append("Variantes:")
     for v in p.get("variants", []):
         valores = ", ".join(_texto_o_vacio(val) for val in v.get("values", []))
@@ -591,9 +663,17 @@ async def obtener_detalle_producto(product_id: str) -> str:
         stock = v.get("stock")
         con_control_stock = v.get("stock_management", True)
 
-        precio_txt = f"${precio:,.0f}".replace(",", ".") if precio is not None else "sin precio"
-        if promo is not None and promo != precio:
-            precio_txt += f" (promo: ${promo:,.0f})".replace(",", ".")
+        web = precios_web.get(str(v.get("id")))
+        if web and web["antes"] and web["precio"] < web["antes"] - 0.5:
+            precio_txt = f"{_pesos(web['precio'])} (antes {_pesos(web['antes'])}" + (
+                f", {web['descuento']:g}% OFF)" if web.get("descuento") else ")"
+            )
+        elif web:
+            precio_txt = _pesos(web["precio"])
+        else:
+            precio_txt = _pesos(precio) if precio is not None else "sin precio"
+            if promo is not None and promo != precio:
+                precio_txt += f" (promo: {_pesos(promo)})"
 
         if con_control_stock:
             stock_txt = f"{stock} unidades" if (stock or 0) > 0 else "SIN STOCK"
