@@ -7,8 +7,10 @@ todo el catalogo, y bajar 1.500 productos en cada consulta no se puede (son ~30 
 ~36 MB). Por eso se guarda una copia compacta en memoria y se busca ahi.
 
 Como se mantiene al dia:
-- Al arrancar se baja el catalogo completo (en segundo plano: el bot responde igual mientras
-  tanto, con la busqueda en vivo de siempre).
+- Despues de cada sincronizacion se guarda una copia en el disco persistente (copia_en_disco).
+  Al arrancar se lee esa copia (queda lista en un segundo, sin esperar a Tienda Nube) y se
+  piden enseguida los cambios desde que se guardo. Solo si no hay copia se baja todo, y
+  mientras tanto el bot usa la busqueda en vivo de siempre.
 - Cada 10 minutos se piden solo los productos que cambiaron (updated_at_min): es liviano y
   deja el stock y los colores casi en tiempo real.
 - Cada 3 horas se vuelve a bajar todo, para sacar de la copia lo que se despublico o borro,
@@ -28,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from agent import copia_en_disco
 from agent.tools import (
     TIENDANUBE_ACCESS_TOKEN,
     TIENDANUBE_BASE_URL,
@@ -137,6 +140,31 @@ async def _bajar(params_extra: dict) -> list[dict] | None:
             pagina += 1
 
 
+async def _guardar_copia() -> None:
+    datos = {
+        "completo_en": _estado["completo_en"].isoformat() if _estado["completo_en"] else None,
+        "actualizado_en": _estado["actualizado_en"].isoformat() if _estado["actualizado_en"] else None,
+        "productos": list(_productos.values()),
+    }
+    await asyncio.to_thread(copia_en_disco.guardar, "catalogo", datos)
+
+
+def cargar_copia() -> bool:
+    """Carga la copia guardada en disco. True si habia una utilizable."""
+    datos = copia_en_disco.cargar("catalogo")
+    if not datos or not datos.get("productos") or not datos.get("actualizado_en"):
+        return False
+    _productos.clear()
+    _productos.update({p["id"]: p for p in datos["productos"]})
+    _estado.update(
+        completo_en=datetime.fromisoformat(datos["completo_en"]) if datos.get("completo_en") else None,
+        actualizado_en=datetime.fromisoformat(datos["actualizado_en"]),
+        ultimo_error=None,
+    )
+    logger.info(f"Catalogo: {len(_productos)} productos cargados de la copia en disco ({datos['actualizado_en']})")
+    return True
+
+
 async def sincronizar_completo() -> bool:
     inicio = datetime.now(timezone.utc)
     t = time.time()
@@ -149,6 +177,7 @@ async def sincronizar_completo() -> bool:
     _productos.update({p["id"]: p for p in nuevos})
     _estado.update(completo_en=inicio, actualizado_en=inicio, ultimo_error=None)
     logger.info(f"Catalogo completo: {len(_productos)} productos en {time.time() - t:.0f}s")
+    await _guardar_copia()
     return True
 
 
@@ -164,6 +193,7 @@ async def sincronizar_incremental() -> bool:
     _estado.update(actualizado_en=inicio, ultimo_error=None)
     if cambiados:
         logger.info(f"Catalogo: {len(cambiados)} productos actualizados")
+        await _guardar_copia()
     return True
 
 
@@ -172,8 +202,15 @@ async def mantener_actualizado() -> None:
     if not TIENDANUBE_STORE_ID or not TIENDANUBE_ACCESS_TOKEN:
         logger.warning("Catalogo: falta la conexion con Tienda Nube, no se arma la copia en memoria")
         return
-    while not await sincronizar_completo():
-        await asyncio.sleep(60)
+    if cargar_copia():
+        # Lo que cambio mientras el bot estaba apagado (el deploy, o mas si estuvo caido).
+        try:
+            await sincronizar_incremental()
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"Catalogo: error actualizando la copia cargada: {e}")
+    else:
+        while not await sincronizar_completo():
+            await asyncio.sleep(60)
     while True:
         await asyncio.sleep(INTERVALO_INCREMENTAL)
         try:

@@ -3,7 +3,9 @@
 .env.bak.*
 *.bak
 
-# Base de datos local
+# Base de datos local y copias del catalogo y de los clientes (tienen datos de clientes)
+copias/
+*.json.gz
 *.db
 *.sqlite
 *.sqlite3

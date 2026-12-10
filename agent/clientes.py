@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
+from agent import copia_en_disco
 from agent.tools import TIENDANUBE_ACCESS_TOKEN, TIENDANUBE_BASE_URL, TIENDANUBE_STORE_ID, _headers, cliente_tiendanube
 
 logger = logging.getLogger("agentkit")
@@ -161,6 +162,35 @@ async def _bajar(params_extra: dict) -> list[dict] | None:
             pagina += 1
 
 
+async def _guardar_copia() -> None:
+    edad_completa = time.monotonic() - _ultima_completa if _ultima_completa is not None else None
+    datos = {
+        "actualizado_en": _ultima_actualizacion.isoformat() if _ultima_actualizacion else None,
+        "completa_en": (
+            (datetime.now(timezone.utc) - timedelta(seconds=edad_completa)).isoformat()
+            if edad_completa is not None else None
+        ),
+        "pedidos": list(_pedidos.values()),
+    }
+    await asyncio.to_thread(copia_en_disco.guardar, "clientes", datos)
+
+
+def cargar_copia() -> bool:
+    """Carga la copia guardada en disco. True si habia una utilizable."""
+    global _pedidos, _ultima_completa, _ultima_actualizacion
+    datos = copia_en_disco.cargar("clientes")
+    if not datos or not datos.get("pedidos") or not datos.get("actualizado_en") or not datos.get("completa_en"):
+        return False
+    _pedidos = {p["id"]: p for p in datos["pedidos"]}
+    _reindexar()
+    _ultima_actualizacion = datetime.fromisoformat(datos["actualizado_en"])
+    # Se respeta cuando fue la ultima descarga completa, para no repetirla al toque de cada deploy.
+    hace = (datetime.now(timezone.utc) - datetime.fromisoformat(datos["completa_en"])).total_seconds()
+    _ultima_completa = time.monotonic() - max(hace, 0)
+    logger.info(f"Clientes: {len(_pedidos)} pedidos, {len(_indice)} telefonos cargados de la copia en disco")
+    return True
+
+
 async def sincronizar_completo() -> bool:
     global _pedidos, _ultima_completa, _ultima_actualizacion
     if not TIENDANUBE_STORE_ID or not TIENDANUBE_ACCESS_TOKEN:
@@ -176,6 +206,7 @@ async def sincronizar_completo() -> bool:
     _ultima_completa = time.monotonic()
     _ultima_actualizacion = desde
     logger.info(f"Clientes: {len(_pedidos)} pedidos, {len(_indice)} telefonos ({time.monotonic() - inicio:.0f}s)")
+    await _guardar_copia()
     return True
 
 
@@ -191,15 +222,19 @@ async def sincronizar_incremental() -> bool:
     for p in crudos:
         if p.get("id"):
             _pedidos[p["id"]] = _compactar(p)
+    _ultima_actualizacion = desde
     if crudos:
         _reindexar()
-    _ultima_actualizacion = desde
+        await _guardar_copia()
     return True
 
 
 async def mantener_actualizado() -> None:
     """Tarea de fondo: indice completo al arrancar y cada 6 h, cambios cada 10 min."""
-    await asyncio.sleep(30)  # que primero cargue el catalogo
+    if cargar_copia():
+        await asyncio.sleep(5)  # enseguida: lo que cambio mientras el bot estaba apagado
+    else:
+        await asyncio.sleep(30)  # que primero cargue el catalogo
     while True:
         try:
             vencida = _ultima_completa is None or time.monotonic() - _ultima_completa > INTERVALO_COMPLETO
