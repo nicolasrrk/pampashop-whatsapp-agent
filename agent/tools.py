@@ -171,45 +171,51 @@ async def buscar_productos_tienda_nube(consulta: str, color: str | None = None, 
     talle = (str(talle or "")).strip() or None
     nota = ""
 
-    if color or talle:
-        # Import local: agent/catalogo.py importa este modulo, asi que importarlo arriba
-        # armaria un ciclo.
-        from agent import catalogo
+    # Import local: agent/catalogo.py importa este modulo, asi que importarlo arriba
+    # armaria un ciclo.
+    from agent import catalogo
 
-        productos = catalogo.buscar(consulta, color, talle=talle)
-        colores = separar_colores(color)
+    # Se busca primero en la copia del catalogo: mira nombre, marca, etiquetas y
+    # descripcion, y entiende rasgos ("sin cordones" -> slip on, calce facil...). El "q"
+    # de Tienda Nube no: buscando "sin cordones" traia justo los que dicen "cordones".
+    productos = catalogo.buscar(consulta, color, talle=talle)
+    if productos == [] and not (color or talle):
+        # Nada en la copia: puede ser un SKU, que solo conoce la busqueda en vivo.
+        productos = await _buscar_productos_crudos(consulta)
         if productos is None:
-            # La copia en memoria todavia esta cargando (recien arranco el servidor): se usa
-            # la busqueda en vivo y se filtra por color solo entre esos resultados.
-            en_vivo = await _buscar_productos_crudos(consulta)
-            if en_vivo is None:
-                return "No pude consultar el catalogo ahora mismo. Probemos de nuevo en un momento."
-            productos = [p for p in en_vivo if variantes_que_cumplen(p, colores, talle)]
-            nota = "\n(Busqueda parcial: el catalogo completo se esta cargando; puede haber mas opciones en ese color.)"
+            return "No pude consultar el catalogo ahora mismo. Probemos de nuevo en un momento."
         if not productos:
-            return (
-                f"No encontre productos que coincidan con '{consulta}'"
-                + (f" en color {color}" if color else "")
-                + (f" con stock en talle {talle}" if talle else " con stock")
-                + " en el catalogo."
-            )
-        # Las lineas muestran los colores con stock; aca se agrega lo que cumple el filtro pedido.
-        lineas = [_linea_producto(p) + _detalle_del_filtro(p, colores, talle) for p in productos]
-        return (
-            "\n".join(lineas)
-            + "\n(Colores y stock segun el catalogo guardado, que se actualiza cada pocos minutos: "
-            "antes de asegurar stock o talle, confirmalo con obtener_detalle_producto.)"
-            + nota
-        )
+            return f"No encontre productos que coincidan con '{consulta}' en el catalogo."
+        return "\n".join(_linea_producto(p) for p in productos)
 
-    productos = await _buscar_productos_crudos(consulta)
+    colores = separar_colores(color)
     if productos is None:
-        return "No pude consultar el catalogo ahora mismo. Probemos de nuevo en un momento."
-
+        # La copia en memoria todavia esta cargando (recien arranco el servidor): se usa
+        # la busqueda en vivo y, si se pidio, se filtra por color/talle entre esos resultados.
+        en_vivo = await _buscar_productos_crudos(consulta)
+        if en_vivo is None:
+            return "No pude consultar el catalogo ahora mismo. Probemos de nuevo en un momento."
+        productos = [p for p in en_vivo if variantes_que_cumplen(p, colores, talle)] if (colores or talle) else en_vivo
+        nota = "\n(Busqueda parcial: el catalogo completo se esta cargando; puede haber mas opciones.)"
     if not productos:
-        return f"No encontre productos que coincidan con '{consulta}' en el catalogo."
-
-    return "\n".join(_linea_producto(p) for p in productos)
+        return (
+            f"No encontre productos que coincidan con '{consulta}'"
+            + (f" en color {color}" if color else "")
+            + (f" con stock en talle {talle}" if talle else " con stock")
+            + " en el catalogo."
+        )
+    # Las lineas muestran los colores con stock; aca se agrega lo que cumple el filtro pedido
+    # y, si se pidio "sin cordones", que tipo de calce tiene cada uno.
+    lineas = [
+        _linea_producto(p) + (_detalle_del_filtro(p, colores, talle) if (colores or talle) else "") + catalogo.rasgos(p, consulta)
+        for p in productos
+    ]
+    return (
+        "\n".join(lineas)
+        + "\n(Colores y stock segun el catalogo guardado, que se actualiza cada pocos minutos: "
+        "antes de asegurar stock o talle, confirmalo con obtener_detalle_producto.)"
+        + nota
+    )
 
 
 # Los clientes (y el modelo) nombran los colores como en una revista, pero en Tienda Nube

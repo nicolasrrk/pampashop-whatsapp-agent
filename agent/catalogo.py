@@ -34,6 +34,7 @@ from agent.tools import (
     TIENDANUBE_STORE_ID,
     _PALABRAS_VACIAS,
     _headers,
+    _tiene_stock,
     _texto_o_vacio,
     _valor_variante,
     _variante_disponible,
@@ -201,14 +202,86 @@ def resumen() -> dict:
 # ── Busqueda ─────────────────────────────────────────────────────────────────
 
 
+# Rasgos que el cliente pide con otras palabras que las del catalogo. La consulta se lleva
+# a una palabra clave y esa palabra coincide con cualquiera de sus equivalentes.
+# Importante "sin cordones": buscado palabra por palabra traia justo lo contrario (todo lo
+# que dice "cordones" en el nombre).
+_FRASES = [
+    (r"\bsin (?:los )?cordon(?:es)?\b|\bslip ?on\b|\bsin atar\b|\bsin abrochar\b|\bcalce facil\b", " sincordon "),
+    (r"\btela (?:elastizada|elastica|tejida)\b|\bknit\b|\btejid[ao]s?\b", " tejida "),
+    (r"\b(?:respirable|transpirable|fresca|liviana)s?\b", " respirable "),
+]
+_SINONIMOS = {
+    "sincordon": ("slip on", "slip-on", "sin cordon", "calce facil", "elastic", "abrojo"),
+    "tejida": ("tejid", "knit", "elastiz", "elastic", "malla", "mesh", "stretch"),
+    "respirable": ("respirable", "transpirable", "malla", "mesh", "calad", "liviana", "tejid", "knit"),
+    "dama": ("mujer", "dama"),
+    "mujer": ("mujer", "dama"),
+}
+# Si el cliente pide un genero, se descartan los productos cuyo NOMBRE dice otro.
+_GENEROS = {
+    "mujer": ("mujer", "dama"), "dama": ("mujer", "dama"),
+    "hombre": ("hombre",), "caballero": ("hombre", "caballero"),
+    "nino": ("nino",), "nene": ("nino",), "nina": ("nina",), "nena": ("nina",),
+}
+_TODOS_LOS_GENEROS = ("mujer", "dama", "hombre", "caballero", "nino", "nina")
+# Tipos de calzado: si el cliente nombra uno, los productos de ese tipo van primero (una
+# chinela no deberia salir antes que una zapatilla cuando pidio zapatillas).
+_TIPOS_DE_CALZADO = {
+    "zapatilla", "sandalia", "bota", "botineta", "borcego", "zapato", "chatita", "pancha",
+    "mocasin", "ojota", "chinela", "zueco", "sueco", "alpargata", "guillermina", "texana",
+    "stiletto", "suecos", "botin", "nautico",
+}
+
+
+def _coincide(palabra: str, texto: str) -> bool:
+    return any(s in texto for s in _SINONIMOS.get(palabra, (palabra,)))
+
+
+def _genero_compatible(palabras: list[str], nombre: str) -> bool:
+    pedidos = {g for w in palabras for g in _GENEROS.get(w, ())}
+    if not pedidos:
+        return True
+    dice = {g for g in _TODOS_LOS_GENEROS if re.search(rf"\b{g}s?\b", nombre)}
+    return not dice or bool(dice & pedidos) or "unisex" in nombre
+
+
+_TIPOS_DE_CALCE = [
+    ("slip on", "slip on (sin cordones)"),
+    ("slip-on", "slip on (sin cordones)"),
+    ("sin cordon", "sin cordones"),
+    ("calce facil", "calce fácil (sin atar)"),
+    ("cordones elastic", "cordones elásticos (no se atan)"),
+    ("abrojo", "con abrojo"),
+    ("elastic", "con elástico"),
+]
+
+
+def rasgos(p: dict, consulta: str) -> str:
+    """
+    Para la linea del resultado: QUE tipo de calce tiene un producto que se trajo por
+    "sin cordones", sacado de su nombre o descripcion. Asi el modelo lo dice con exactitud
+    ("calce facil", "con abrojo") en vez de suponerlo mirando el nombre.
+    """
+    if "sincordon" not in _tokens(consulta, set()):
+        return ""
+    for clave, texto in _TIPOS_DE_CALCE:
+        if clave in p.get("_texto", ""):
+            return f" | calce: {texto}"
+    return ""
+
+
 def _tokens(consulta: str, excluir: set[str]) -> list[str]:
     """Palabras utiles de la consulta, normalizadas y en singular simple (sandalias -> sandalia)."""
     vacias = {_norm(w) for w in _PALABRAS_VACIAS}
     salida = []
-    for palabra in re.findall(r"[a-z0-9]+", _norm(consulta)):
+    consulta = _norm(consulta)
+    for patron, clave in _FRASES:
+        consulta = re.sub(patron, clave, consulta)
+    for palabra in re.findall(r"[a-z0-9]+", consulta):
         if palabra in vacias or len(palabra) <= 2 or palabra in excluir:
             continue
-        salida.append(palabra[:-1] if len(palabra) > 3 and palabra.endswith("s") else palabra)
+        salida.append(palabra[:-1] if len(palabra) > 3 and palabra.endswith("s") and palabra not in _SINONIMOS else palabra)
     return list(dict.fromkeys(salida))
 
 
@@ -233,12 +306,25 @@ def buscar(consulta: str, color: str | None = None, limite: int = 10, talle: str
 
     resultados = []
     for p in _productos.values():
-        puntaje = sum(1 for w in palabras if w in p["_texto"])
-        if palabras and puntaje < minimo:
+        nombre = _norm(_texto_o_vacio(p.get("name")))
+        en_texto = [w for w in palabras if _coincide(w, p["_texto"])]
+        if palabras and len(en_texto) < minimo:
             continue
+        # Un rasgo pedido explicitamente (sin cordones, tela tejida) es obligatorio, no suma
+        # puntos nomas: un producto sin ese rasgo no es lo que el cliente pidio.
+        if "sincordon" in palabras and "sincordon" not in en_texto:
+            continue
+        if "sincordon" in palabras and "cordon" in nombre and not re.search(r"elastic|elastiz|sin cordon", nombre):
+            continue
+        if not _genero_compatible(palabras, nombre):
+            continue
+        # Lo que coincide en el NOMBRE pesa mas que lo que aparece en la descripcion.
+        puntaje = len(en_texto) + 0.5 * sum(1 for w in en_texto if _coincide(w, nombre))
+        puntaje += sum(2 for w in palabras if w in _TIPOS_DE_CALZADO and w in nombre)
         if (colores or talle) and not variantes_que_cumplen(p, colores, talle):
             continue
         resultados.append((puntaje, p))
 
-    resultados.sort(key=lambda x: (-x[0], _texto_o_vacio(x[1].get("name"))))
+    # Mas coincidencias primero; a igual puntaje, los que tienen stock antes que los agotados.
+    resultados.sort(key=lambda x: (-x[0], not _tiene_stock(x[1]), _texto_o_vacio(x[1].get("name"))))
     return [p for _, p in resultados[:limite]]
