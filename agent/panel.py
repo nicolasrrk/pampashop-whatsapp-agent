@@ -22,6 +22,7 @@ from datetime import date, datetime
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
+from agent import clientes
 from agent.brain import cargar_system_prompt
 from agent.envio_fotos import enviar_fotos, nota_de_fotos
 from agent.informes import resumen_a_xlsx, texto_resumen
@@ -97,6 +98,7 @@ async def datos_leads(request: Request, limite: int = Query(50, ge=1, le=200)):
             "nombre": nombre_para_mostrar(lead.nombre_manual, lead.nombre_whatsapp),
             "nombre_manual": lead.nombre_manual or "",
             "actualizado_en": lead.actualizado_en.isoformat() if lead.actualizado_en else None,
+            "cliente": clientes.etiqueta(lead.telefono),
         }
         for lead in leads
     ]
@@ -807,6 +809,7 @@ PAGINA = """<!doctype html>
   .etiqueta { font-size:9.5px; padding:2px 7px; border-radius:20px; font-weight:600;
     background:var(--alerta-bg); color:var(--alerta); letter-spacing:.2px; }
   .etiqueta.manual { background:var(--ambar-bg); color:var(--ambar); margin-left:4px; }
+  .etiqueta.cliente { background:var(--verde-bg, #e7f6ec); color:var(--verde, #1e8e3e); margin-left:4px; }
   .btn-resolver {
     display:inline-flex; align-items:center; justify-content:center; vertical-align:middle;
     width:16px; height:16px; margin-left:5px; border-radius:50%; border:1px solid var(--verde);
@@ -1361,6 +1364,7 @@ function pintarChats(leads) {
           ${l.escalado ? `<span class="etiqueta">espera persona</span><button type="button" class="btn-resolver"
             title="Ya le contestamos: sacar el aviso" onclick="event.stopPropagation(); resolverEscalado('${escapar(l.telefono)}')">&#10003;</button>` : ""}
           ${!l.bot_activo ? '<span class="etiqueta manual">modo manual</span>' : ""}
+          ${l.cliente ? `<span class="etiqueta cliente" title="${escapar(l.cliente)}">&#128717;&#65039; ${escapar(l.cliente)}</span>` : ""}
         </div>
         <div class="ultimo">${l.ultimo_mensaje === TEXTO_FOTO ? "&#128247; Foto" : escapar(l.ultimo_mensaje)}</div>
       </div>
@@ -2000,7 +2004,7 @@ async function refrescar(forzarAbajo) {
       pedir("/panel/datos/borradores").catch(() => []),
     ]);
     globo.textContent = bs.length; globo.style.display = bs.length ? "inline-block" : "none";
-    const firmaLista = JSON.stringify(leads.map(l => l.telefono + l.actualizado_en + l.escalado + l.bot_activo + l.nombre));
+    const firmaLista = JSON.stringify(leads.map(l => l.telefono + l.actualizado_en + l.escalado + l.bot_activo + l.nombre + l.cliente));
     if (firmaLista !== ultimaFirmaLista) { pintarChats(leads); ultimaFirmaLista = firmaLista; }
 
     if (vista === "conversacion" && telActual) {

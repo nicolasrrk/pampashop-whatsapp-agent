@@ -26,6 +26,7 @@ import anthropic
 import yaml
 from dotenv import load_dotenv
 
+from agent import clientes
 from agent.escalacion import escalar_desde_agente
 from agent.memory import listar_ejemplos, obtener_config
 from agent.tools import (
@@ -727,6 +728,16 @@ async def generar_respuesta(
         + await _bloque_tendencias()
         + await _bloque_ejemplos()
     )
+    # La ficha del cliente va en un bloque aparte, DESPUES del cacheado: cambia de un
+    # cliente a otro y, si fuera adentro, rompería la cache del prompt grande.
+    bloques_system = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+    try:
+        ficha_cliente = clientes.ficha(telefono, hoy_argentina()) if telefono else None
+    except Exception as e:  # noqa: BLE001 - sin ficha el bot contesta igual
+        logger.warning(f"No se pudo armar la ficha del cliente: {e}")
+        ficha_cliente = None
+    if ficha_cliente:
+        bloques_system.append({"type": "text", "text": ficha_cliente})
     mensajes: list[dict] = [{"role": m["role"], "content": m["content"]} for m in historial]
 
     contenido_usuario: list[dict] = []
@@ -755,7 +766,7 @@ async def generar_respuesta(
             # mensaje (una por cada paso de herramientas) y de cada mensaje siguiente
             # del mismo cliente. Cachearlo hace que esas repeticiones salgan ~90% mas
             # baratas y no cuenten contra el limite de tokens por minuto.
-            system=[{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
+            system=bloques_system,
             messages=mensajes,
             output_config={"effort": ESFUERZO} if ESFUERZO else {},
             **extra,

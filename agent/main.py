@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-from agent import catalogo, seguimiento
+from agent import catalogo, clientes, seguimiento
 from agent.envio_fotos import enviar_fotos, nota_de_fotos
 from agent.brain import (
     generar_respuesta,
@@ -119,6 +119,9 @@ async def lifespan(app: FastAPI):
     # y el servidor tiene que atender mensajes desde el primer segundo. Hasta que termine,
     # la busqueda por color cae a la busqueda en vivo.
     tarea_catalogo = asyncio.create_task(catalogo.mantener_actualizado())
+    # Indice de clientes que ya compraron (agent/clientes.py): telefono -> pedidos.
+    # Completo al arrancar y cada 6 h; cada 10 min suma los pedidos nuevos o cambiados.
+    tarea_clientes = asyncio.create_task(clientes.mantener_actualizado())
     # Seguimiento de posibles ventas (agent/seguimiento.py). Corre siempre, pero no hace
     # nada mientras el interruptor del panel este apagado, que es como arranca.
     tarea_seguimiento = asyncio.create_task(seguimiento.mantener_activo(proveedor)) if proveedor else None
@@ -126,6 +129,7 @@ async def lifespan(app: FastAPI):
     yield
 
     tarea_catalogo.cancel()
+    tarea_clientes.cancel()
     if tarea_seguimiento:
         tarea_seguimiento.cancel()
 
@@ -158,6 +162,7 @@ async def health_check():
         "panel": "activo" if PANEL_TOKEN_CONFIGURADO else "sin PANEL_TOKEN",
         "version": VERSION_DESPLEGADA,
         "catalogo": catalogo.resumen(),
+        "clientes": clientes.resumen(),
     }
 
 
