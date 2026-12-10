@@ -138,13 +138,13 @@ def _filtro_rapido(charla: list) -> str | None:
 
 async def _compro_en_la_web(telefono: str, desde: datetime) -> bool | None:
     """True si hay un pedido con ese celular desde "desde". None si no se pudo consultar."""
-    from agent.tools import TIENDANUBE_ACCESS_TOKEN, TIENDANUBE_BASE_URL, TIENDANUBE_STORE_ID, _headers
+    from agent.tools import TIENDANUBE_ACCESS_TOKEN, TIENDANUBE_BASE_URL, TIENDANUBE_STORE_ID, _headers, cliente_tiendanube
 
     buscado = _digitos_finales(telefono)
     if not buscado or not TIENDANUBE_STORE_ID or not TIENDANUBE_ACCESS_TOKEN:
         return None
     try:
-        async with httpx.AsyncClient(timeout=20.0) as cliente:
+        async with cliente_tiendanube(timeout=20.0) as cliente:
             r = await cliente.get(
                 f"{TIENDANUBE_BASE_URL}/{TIENDANUBE_STORE_ID}/orders",
                 headers=_headers(),

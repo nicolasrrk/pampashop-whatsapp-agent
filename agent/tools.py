@@ -51,6 +51,32 @@ def _headers() -> dict:
     }
 
 
+# ── Lista de IPs permitidas de Tienda Nube ──────────────────────────────────
+# Tienda Nube exige que cada app declare desde que IPs llama a la API (obligatorio desde el
+# 20/12/2026). Mientras la lista tiene al menos una entrada, cada respuesta trae
+# X-Ip-Allowlist (allowed | would-block | blocked) y X-Ip-Allowlist-Client-Ip (la IP desde
+# la que la vio llegar). Se guarda lo ultimo visto para mostrarlo en el health check: asi se
+# sabe la IP real de salida del servidor y si estaria bloqueada, ANTES de activar el bloqueo.
+estado_ip_allowlist: dict = {}
+_ips_avisadas: set[str] = set()
+
+
+async def _registrar_ip_allowlist(respuesta: httpx.Response) -> None:
+    decision = respuesta.headers.get("X-Ip-Allowlist")
+    if not decision:
+        return
+    ip = respuesta.headers.get("X-Ip-Allowlist-Client-Ip", "")
+    estado_ip_allowlist.update({"decision": decision, "ip": ip})
+    if decision != "allowed" and ip not in _ips_avisadas:
+        _ips_avisadas.add(ip)
+        logger.warning(f"Tienda Nube: la IP {ip} NO esta en la lista de IPs permitidas ({decision})")
+
+
+def cliente_tiendanube(**kwargs) -> httpx.AsyncClient:
+    """Cliente HTTP para la API de Tienda Nube: anota que dice la lista de IPs permitidas."""
+    return httpx.AsyncClient(event_hooks={"response": [_registrar_ip_allowlist]}, **kwargs)
+
+
 def _texto_o_vacio(campo) -> str:
     """
     Los campos de texto de Tiendanube vienen como {"es": "...", "pt": "...'} por el
@@ -79,7 +105,7 @@ async def _consultar_productos_tienda_nube(params: dict) -> list[dict] | None:
     """Llamada cruda a GET /products. Devuelve None si hubo un error de red o de la API."""
     url = f"{TIENDANUBE_BASE_URL}/{TIENDANUBE_STORE_ID}/products"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as cliente:
+        async with cliente_tiendanube(timeout=15.0) as cliente:
             r = await cliente.get(url, params=params, headers=_headers())
     except httpx.HTTPError as e:
         logger.error(f"Error de red consultando productos en Tienda Nube: {e}")
@@ -365,7 +391,7 @@ async def fotos_de_producto(product_id: str) -> tuple[str, list[str]] | str:
 
     url = f"{TIENDANUBE_BASE_URL}/{TIENDANUBE_STORE_ID}/products/{product_id}"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as cliente:
+        async with cliente_tiendanube(timeout=15.0) as cliente:
             r = await cliente.get(url, headers=_headers())
     except httpx.HTTPError as e:
         logger.error(f"Error de red buscando las fotos del producto {product_id}: {e}")
@@ -533,7 +559,7 @@ async def obtener_detalle_producto(product_id: str) -> str:
     url = f"{TIENDANUBE_BASE_URL}/{TIENDANUBE_STORE_ID}/products/{product_id}"
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as cliente:
+        async with cliente_tiendanube(timeout=15.0) as cliente:
             r = await cliente.get(url, headers=_headers())
     except httpx.HTTPError as e:
         logger.error(f"Error de red consultando el producto {product_id} en Tienda Nube: {e}")
@@ -591,7 +617,7 @@ async def consultar_pedido(numero_pedido: str) -> str:
     params = {"q": numero_pedido, "per_page": 10}
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as cliente:
+        async with cliente_tiendanube(timeout=15.0) as cliente:
             r = await cliente.get(url, params=params, headers=_headers())
     except httpx.HTTPError as e:
         logger.error(f"Error de red consultando el pedido {numero_pedido} en Tienda Nube: {e}")

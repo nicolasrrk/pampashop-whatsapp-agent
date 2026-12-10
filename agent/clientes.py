@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
-from agent.tools import TIENDANUBE_ACCESS_TOKEN, TIENDANUBE_BASE_URL, TIENDANUBE_STORE_ID, _headers
+from agent.tools import TIENDANUBE_ACCESS_TOKEN, TIENDANUBE_BASE_URL, TIENDANUBE_STORE_ID, _headers, cliente_tiendanube
 
 logger = logging.getLogger("agentkit")
 
@@ -149,7 +149,7 @@ async def _pedir(cliente: httpx.AsyncClient, params: dict) -> list[dict] | None:
 
 async def _bajar(params_extra: dict) -> list[dict] | None:
     todos: list[dict] = []
-    async with httpx.AsyncClient(timeout=60.0) as cliente:
+    async with cliente_tiendanube(timeout=60.0) as cliente:
         pagina = 1
         while True:
             lote = await _pedir(cliente, {"per_page": _POR_PAGINA, "page": pagina, "fields": _CAMPOS, **params_extra})

@@ -18,6 +18,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from agent import catalogo, clientes, seguimiento
+from agent.tools import estado_ip_allowlist
 from agent.envio_fotos import enviar_fotos, nota_de_fotos
 from agent.brain import (
     generar_respuesta,
@@ -163,6 +164,8 @@ async def health_check():
         "version": VERSION_DESPLEGADA,
         "catalogo": catalogo.resumen(),
         "clientes": clientes.resumen(),
+        # Que IP ve Tienda Nube y si esta en la lista de IPs permitidas (vacio: lista sin entradas).
+        "tiendanube_ip": estado_ip_allowlist or None,
     }
 
 

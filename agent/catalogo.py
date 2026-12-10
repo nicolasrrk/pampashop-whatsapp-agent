@@ -35,6 +35,7 @@ from agent.tools import (
     _PALABRAS_VACIAS,
     _headers,
     _tiene_stock,
+    cliente_tiendanube,
     _texto_o_vacio,
     _valor_variante,
     _variante_disponible,
@@ -121,7 +122,7 @@ async def _pedir(cliente: httpx.AsyncClient, params: dict) -> list[dict] | None:
 async def _bajar(params_extra: dict) -> list[dict] | None:
     """Todas las paginas de productos publicados con esos filtros, o None si alguna fallo."""
     productos: list[dict] = []
-    async with httpx.AsyncClient(timeout=60.0) as cliente:
+    async with cliente_tiendanube(timeout=60.0) as cliente:
         pagina = 1
         while True:
             lote = await _pedir(
