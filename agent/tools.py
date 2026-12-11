@@ -525,13 +525,17 @@ async def comparar_con_fotos_del_catalogo(consultas: list[str]) -> list[dict] | 
     bloques: list[dict] = [
         {
             "type": "text",
-            "text": f"Candidatos del catalogo ({len(ordenados)}), cada uno con su foto principal:",
+            "text": (
+                f"Productos del catalogo para comparar con la foto ({len(ordenados)}), cada uno "
+                "con su foto principal. Ante el cliente nombralos por marca y modelo, nunca por "
+                "su orden en esta lista."
+            ),
         }
     ]
-    for n, (p, foto) in enumerate(zip(ordenados, fotos), start=1):
+    for p, foto in zip(ordenados, fotos):
         linea = _linea_producto(p).removeprefix("- ")
         bloques.append(
-            {"type": "text", "text": f"Candidato {n}: {linea}" + ("" if foto else " | (sin foto disponible)")}
+            {"type": "text", "text": f"Producto: {linea}" + ("" if foto else " | (sin foto disponible)")}
         )
         if foto:
             bloques.append(foto)

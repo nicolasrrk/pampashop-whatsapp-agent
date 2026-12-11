@@ -323,6 +323,18 @@ def _tokens(consulta: str, excluir: set[str]) -> list[str]:
     return list(dict.fromkeys(salida))
 
 
+def _codigos(consulta: str) -> list[str]:
+    """Codigos de modelo de la consulta, solo los numeros (6 o mas digitos, con o sin separadores)."""
+    salida = []
+    for crudo in re.findall(r"\d[\d .\-/]{4,}\d", consulta or ""):
+        # El codigo entero ("6292 280" -> "6292280") y cada bloque largo por separado, por si
+        # quedo pegado a un talle ("37 6292280").
+        for digitos in [re.sub(r"\D", "", crudo), *re.findall(r"\d+", crudo)]:
+            if len(digitos) >= 6:
+                salida.append(digitos)
+    return list(dict.fromkeys(salida))
+
+
 def buscar(consulta: str, color: str | None = None, limite: int = 10, talle: str | None = None) -> list[dict] | None:
     """
     Productos de la copia que coinciden con 'consulta' (palabras en nombre, marca, etiquetas
@@ -362,6 +374,21 @@ def buscar(consulta: str, color: str | None = None, limite: int = 10, talle: str
         if (colores or talle) and not variantes_que_cumplen(p, colores, talle):
             continue
         resultados.append((puntaje, p))
+
+    # Un codigo de modelo es lo mas especifico que puede pedir el cliente: si algun producto
+    # lo tiene en el nombre, van solo esos. Se compara la secuencia de numeros, asi da igual
+    # si lo escribio todo junto ("6292280") o separado ("6292-280-7286", "6292.280").
+    codigos = _codigos(consulta)
+    if codigos:
+        por_codigo = []
+        for p in _productos.values():
+            digitos = re.sub(r"\D", "", _texto_o_vacio(p.get("name")))
+            if any(c in digitos for c in codigos):
+                if (colores or talle) and not variantes_que_cumplen(p, colores, talle):
+                    continue
+                por_codigo.append((100 + sum(1 for w in palabras if _coincide(w, p["_texto"])), p))
+        if por_codigo:
+            resultados = por_codigo
 
     # Mas coincidencias primero; a igual puntaje, los que tienen stock antes que los agotados.
     resultados.sort(key=lambda x: (-x[0], not _tiene_stock(x[1]), _texto_o_vacio(x[1].get("name"))))

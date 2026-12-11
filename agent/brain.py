@@ -28,7 +28,7 @@ from dotenv import load_dotenv
 
 from agent import clientes
 from agent.escalacion import escalar_desde_agente
-from agent.memory import listar_ejemplos, obtener_config
+from agent.memory import fotos_enviadas_desde, listar_ejemplos, obtener_config
 from agent.tools import (
     buscar_productos_tienda_nube,
     comparar_con_fotos_del_catalogo,
@@ -112,7 +112,14 @@ TOOLS = [
                 "product_id": {
                     "type": "string",
                     "description": "Id del producto (el numero que figura como 'id=' en los resultados de busqueda).",
-                }
+                },
+                "reenviar": {
+                    "type": "boolean",
+                    "description": (
+                        "true SOLO si el cliente pide explicitamente que le vuelvas a mandar las "
+                        "fotos que ya le mandaste. Por defecto no se repiten fotos ya enviadas."
+                    ),
+                },
             },
             "required": ["product_id"],
         },
@@ -603,6 +610,43 @@ def _limpiar_formato_whatsapp(texto: str) -> str:
     return texto.strip()
 
 
+_VERBOS_SEGUNDA_PERSONA = {
+    "mando": "me mandaste", "envio": "me enviaste", "paso": "me pasaste", "dijo": "me dijiste",
+    "pidio": "me pediste", "pregunto": "me preguntaste", "escribio": "me escribiste",
+}
+_TERCERA_PERSONA = re.compile(r"\b(mand[oó]|envi[oó]|pas[oó]|dijo|pidi[oó]|pregunt[oó]|escribi[oó]) (?:el|la) client[ea]\b")
+
+
+def _limpiar_texto_interno(texto: str) -> str:
+    """
+    Arregla lo que se le escapa al modelo de su trabajo interno y no tiene sentido para el
+    cliente: etiquetas de las herramientas ("el candidato 8"), variables sin completar
+    ("$precio") o hablar del cliente en tercera persona ("la foto que mando el cliente").
+    Cada arreglo queda en el log, para revisarlo despues.
+    """
+    original = texto
+
+    def segunda_persona(m: re.Match) -> str:
+        verbo = m.group(1).lower().replace("ó", "o")
+        return _VERBOS_SEGUNDA_PERSONA.get(verbo, m.group(0))
+
+    texto = re.sub(r"\b(el|al|del) candidat[oa] (?:n[°º.]?\s*)?\d+\b", r"\1 modelo", texto, flags=re.I)
+    texto = re.sub(r"\bcandidat[oa]s? (?:n[°º.]?\s*)?\d+\b", "modelo", texto, flags=re.I)
+    texto = re.sub(r"\$\s?\{?precio\}?", "el precio", texto, flags=re.I)
+    texto = re.sub(r"\{\{?[a-z_]+\}?\}", "", texto)
+    texto = _TERCERA_PERSONA.sub(segunda_persona, texto)
+    texto = re.sub(
+        r"\b(?:te la|te lo|lo|la) reservo mentalmente\b",
+        lambda m: "Te lo separo" if m.group(0)[0].isupper() else "te lo separo",
+        texto,
+        flags=re.I,
+    )
+    texto = re.sub(r"[ \t]{2,}", " ", texto)
+    if texto != original:
+        logger.warning(f"Se corrigio texto interno en la respuesta: {original[:300]!r}")
+    return texto
+
+
 def _extraer_texto(respuesta) -> str:
     """
     Junta el texto de la respuesta de Claude.
@@ -620,7 +664,11 @@ def _extraer_texto(respuesta) -> str:
 _MAX_MODELOS_CON_FOTOS = 2
 
 
-async def _preparar_fotos(product_id: str, acumuladas: list[dict]) -> str:
+# Fotos ya mandadas a este cliente en este rato no se repiten (salvo que las pida de nuevo).
+_VENTANA_FOTOS_REPETIDAS = timedelta(hours=3)
+
+
+async def _preparar_fotos(product_id: str, acumuladas: list[dict], telefono: str = "", reenviar: bool = False) -> str:
     """
     Busca las fotos de un producto y las deja en 'acumuladas' para que main.py las mande
     despues del texto. Devuelve lo que el modelo tiene que saber: que se van a mandar, o
@@ -640,6 +688,18 @@ async def _preparar_fotos(product_id: str, acumuladas: list[dict]) -> str:
         return encontradas
 
     nombre, links = encontradas
+    if telefono and not reenviar:
+        try:
+            ya_enviadas = await fotos_enviadas_desde(telefono, datetime.now(timezone.utc) - _VENTANA_FOTOS_REPETIDAS)
+        except Exception as e:  # noqa: BLE001 - ante la duda, se mandan
+            logger.warning(f"No se pudo revisar si las fotos ya se habian mandado: {e}")
+            ya_enviadas = set()
+        if links and all(link in ya_enviadas for link in links):
+            return (
+                f"Las fotos de '{nombre}' YA se le mandaron hace un rato en esta charla: no se "
+                "mandan de nuevo. No digas que se las mandas. Si las queria ver de nuevo, volve a "
+                "llamar con reenviar=true; si no, segui la charla (talle, link, como comprar)."
+            )
     for i, link in enumerate(links):
         acumuladas.append({"producto_id": product_id, "url": link, "descripcion": nombre if i == 0 else ""})
     return (
@@ -841,7 +901,12 @@ async def generar_respuesta(
                 if tc.name == "enviar_fotos_producto":
                     # Igual que escalar_a_humano, no va en _HERRAMIENTAS porque tiene estado:
                     # acumula las fotos que main.py va a mandar despues del texto.
-                    resultado = await _preparar_fotos(str(tc.input.get("product_id", "")), fotos_a_enviar)
+                    resultado = await _preparar_fotos(
+                        str(tc.input.get("product_id", "")),
+                        fotos_a_enviar,
+                        telefono=telefono,
+                        reenviar=bool(tc.input.get("reenviar")),
+                    )
                     resultados.append({"type": "tool_result", "tool_use_id": tc.id, "content": resultado})
                     continue
 
@@ -897,7 +962,7 @@ async def generar_respuesta(
         )
 
     partes_texto = [p for p in (*texto_previo, _extraer_texto(respuesta)) if p]
-    texto = _limpiar_formato_whatsapp("\n\n".join(partes_texto))
+    texto = _limpiar_texto_interno(_limpiar_formato_whatsapp("\n\n".join(partes_texto)))
     if not texto:
         logger.warning("El modelo devolvio una respuesta sin texto")
         return obtener_mensaje_fallback(), False, None, []

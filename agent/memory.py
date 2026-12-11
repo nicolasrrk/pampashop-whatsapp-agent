@@ -627,6 +627,19 @@ async def listar_leads(limite: int = 50) -> list[Lead]:
         return list(resultado.scalars().all())
 
 
+async def fotos_enviadas_desde(telefono: str, desde: datetime) -> set[str]:
+    """Links de fotos de producto que ya se le mandaron a ese telefono desde ese momento."""
+    async with async_session() as session:
+        resultado = await session.execute(
+            select(Mensaje.fotos_json).where(
+                Mensaje.telefono == telefono,
+                Mensaje.timestamp >= desde,
+                Mensaje.fotos_json.is_not(None),
+            )
+        )
+        return {link for (crudo,) in resultado.all() for link in _fotos_de(crudo)}
+
+
 def _fotos_de(fotos_json: str | None) -> list[str]:
     """Los links de fotos guardados en un mensaje. Uno roto o vacio no debe romper el panel."""
     if not fotos_json:
