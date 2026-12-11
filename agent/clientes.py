@@ -37,12 +37,15 @@ _DIAS_ENVIO_EN_CURSO = 45  # un envio "en camino" mas viejo que esto no se menci
 
 # Solo lo que usa la ficha: pedir menos campos hace la descarga bastante mas rapida.
 _CAMPOS = (
-    "id,number,created_at,updated_at,status,payment_status,shipping_status,"
+    "id,number,created_at,updated_at,status,payment_status,shipping_status,total,"
     "contact_name,contact_phone,billing_phone,customer,shipping_address,products"
 )
 
 # Pedidos que cuentan como compra (los cancelados, anulados o devueltos no).
 _PAGOS_VALIDOS = {"paid", "partially_paid", "partially_refunded", "pending", "authorized"}
+
+# Subirla cuando cambia lo que se guarda de cada pedido: fuerza a bajar todo de nuevo.
+_VERSION_COPIA = 2
 
 _pedidos: dict[int, dict] = {}            # id de pedido -> pedido compacto
 _indice: dict[str, list[int]] = {}        # telefono normalizado -> ids de pedidos
@@ -106,6 +109,9 @@ def _compactar(p: dict) -> dict:
         "id": p["id"],
         "numero": p.get("number"),
         "fecha": (p.get("created_at") or "")[:10],
+        "creado": p.get("created_at"),
+        # Solo para las metricas de ventas del panel: la ficha que ve el bot nunca muestra montos.
+        "total": p.get("total"),
         "estado": p.get("status"),
         "pago": p.get("payment_status"),
         "envio": p.get("shipping_status"),
@@ -170,6 +176,7 @@ async def _guardar_copia() -> None:
             (datetime.now(timezone.utc) - timedelta(seconds=edad_completa)).isoformat()
             if edad_completa is not None else None
         ),
+        "version": _VERSION_COPIA,
         "pedidos": list(_pedidos.values()),
     }
     await asyncio.to_thread(copia_en_disco.guardar, "clientes", datos)
@@ -181,6 +188,8 @@ def cargar_copia() -> bool:
     datos = copia_en_disco.cargar("clientes")
     if not datos or not datos.get("pedidos") or not datos.get("actualizado_en") or not datos.get("completa_en"):
         return False
+    if datos.get("version") != _VERSION_COPIA:
+        return False  # copia de antes de un cambio de formato (ej. sin el total): se baja todo de nuevo
     _pedidos = {p["id"]: p for p in datos["pedidos"]}
     _reindexar()
     _ultima_actualizacion = datetime.fromisoformat(datos["actualizado_en"])
@@ -253,6 +262,14 @@ def resumen() -> dict:
 
 
 # ---------------------------------------------------------------- ficha
+
+
+def pedidos_de(telefono: str) -> list[dict]:
+    """Todos los pedidos de ese celular (cualquier estado), el mas nuevo primero."""
+    clave = normalizar_telefono(telefono)
+    if not clave:
+        return []
+    return [_pedidos[i] for i in _indice.get(clave, [])]
 
 
 def _compras(telefono: str) -> list[dict]:

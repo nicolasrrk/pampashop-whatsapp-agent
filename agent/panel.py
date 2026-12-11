@@ -22,7 +22,7 @@ from datetime import date, datetime
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
-from agent import clientes
+from agent import clientes, embudo
 from agent.brain import cargar_system_prompt
 from agent.envio_fotos import enviar_fotos, nota_de_fotos
 from agent.informes import resumen_a_xlsx, texto_resumen
@@ -102,6 +102,13 @@ async def datos_leads(request: Request, limite: int = Query(50, ge=1, le=200)):
         }
         for lead in leads
     ]
+
+
+@router.get("/datos/ventas")
+async def datos_ventas(request: Request, dias: int = Query(30, ge=1, le=120)):
+    """Embudo de WhatsApp, ventas atribuidas y contactos para recontactar (ver agent/embudo.py)."""
+    _verificar(request)
+    return await embudo.calcular(dias)
 
 
 @router.get("/datos/conversacion/{telefono}")
@@ -949,6 +956,29 @@ PAGINA = """<!doctype html>
   .prompt-acciones button:disabled { opacity:.5; cursor:default; }
   .guardar-prompt { background:var(--azul); color:#fff; }
 
+  /* ── Ventas (embudo) ── */
+  .periodos { display:flex; gap:6px; margin:0 0 14px; flex-wrap:wrap; }
+  .periodos button { border:1px solid var(--borde); background:var(--panel); color:var(--suave);
+    border-radius:999px; padding:5px 12px; font-size:12.5px; cursor:pointer; font-family:inherit; }
+  .periodos button.activo { background:var(--azul); border-color:var(--azul); color:#fff; font-weight:700; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin-bottom:14px; }
+  .kpi { background:var(--panel); border:1px solid var(--borde); border-radius:14px; padding:12px 14px; box-shadow:var(--sombra); }
+  .kpi .num { font-size:21px; font-weight:800; }
+  .kpi .lbl { font-size:11.5px; color:var(--suave); margin-top:2px; }
+  .embudo-fila { display:grid; grid-template-columns:190px 1fr 92px; gap:10px; align-items:center; margin:7px 0; font-size:13px; }
+  .embudo-barra { background:var(--superficie); border-radius:8px; height:22px; overflow:hidden; }
+  .embudo-barra > div { background:var(--azul); height:100%; border-radius:8px; min-width:2px; }
+  .embudo-fila.compra .embudo-barra > div { background:var(--verde); }
+  .embudo-fila .cant { text-align:right; font-variant-numeric:tabular-nums; color:var(--suave); }
+  .embudo-fila .cant b { color:var(--texto, inherit); }
+  .tabla-ventas { width:100%; border-collapse:collapse; font-size:12.5px; }
+  .tabla-ventas th { text-align:left; font-size:10.5px; text-transform:uppercase; letter-spacing:.5px;
+    color:var(--tenue); padding:6px 8px; border-bottom:1px solid var(--borde); }
+  .tabla-ventas td { padding:7px 8px; border-bottom:1px solid var(--borde); vertical-align:top; }
+  .tabla-ventas td.monto { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .ventas-nota { font-size:11.5px; color:var(--tenue); margin:8px 0 0; line-height:1.5; }
+  @media (max-width:700px) { .embudo-fila { grid-template-columns:120px 1fr 70px; } }
+
   /* ── Ejemplos del equipo ── */
   .btn-ejemplo { background:none; border:0; cursor:pointer; font-size:12px; line-height:1;
     opacity:.5; padding:0 3px; vertical-align:baseline; }
@@ -1038,6 +1068,7 @@ PAGINA = """<!doctype html>
       <button class="nav-btn" data-vista="ejemplos">⭐ <span class="txt">Ejemplos</span></button>
       <button class="nav-btn" data-vista="tendencias">👗 <span class="txt">Tendencias</span></button>
       <button class="nav-btn" data-vista="seguimientos">🔔 <span class="txt">Seguimientos</span></button>
+      <button class="nav-btn" data-vista="ventas">💰 <span class="txt">Ventas</span></button>
       <a class="nav-btn" id="linkMetricas" href="#">📊 <span class="txt">Métricas</span></a>
       <button class="nav-btn" id="btnTema" type="button" data-tema-btn onclick="alternarTema()">&#127769; <span class="txt">Modo oscuro</span></button>
       <a class="nav-btn" id="linkContactos" href="/panel/descargar/contactos.vcf" title="Descarga los contactos con nombre para agendarlos en el celular o en Google Contactos">👤 <span class="txt">Exportar contactos</span></a>
@@ -1108,6 +1139,21 @@ PAGINA = """<!doctype html>
       y como mucho uno por semana a cada cliente. Abajo ves lo que mandó y lo que descartó.
     </p>
     <div id="listaSeguimientos"><p class="vacio">Cargando…</p></div>
+  </div>
+
+  <div class="vista-ejemplos" id="vistaVentas">
+    <div class="prompt-header"><h2>Ventas por WhatsApp</h2></div>
+    <p class="prompt-ayuda">
+      Cada contacto queda en la etapa más alta a la que llegó en el período. Una venta cuenta como
+      de WhatsApp si el pedido pagado en Tienda Nube es del mismo celular que nos escribió en los 14 días
+      anteriores. Se calcula solo, sin gastar consultas a la IA.
+    </p>
+    <div class="periodos" id="periodosVentas">
+      <button type="button" data-dias="7">7 días</button>
+      <button type="button" data-dias="30" class="activo">30 días</button>
+      <button type="button" data-dias="90">90 días</button>
+    </div>
+    <div id="contenidoVentas"><p class="vacio">Cargando…</p></div>
   </div>
 
   <div class="vista-ejemplos" id="vistaEjemplos">
@@ -1216,6 +1262,7 @@ const vistaEjemplos = $("vistaEjemplos"), listaEjemplos = $("listaEjemplos"), co
 const vistaTendencias = $("vistaTendencias"), textoTendencias = $("textoTendencias"), contadorTendencias = $("contadorTendencias");
 const vistaNovedades = $("vistaNovedades"), listaNovedades = $("listaNovedades"), contadorNovedades = $("contadorNovedades");
 const vistaSeguimientos = $("vistaSeguimientos"), listaSeguimientos = $("listaSeguimientos"), btnSeguimientos = $("btnSeguimientos");
+const vistaVentas = $("vistaVentas"), contenidoVentas = $("contenidoVentas"), periodosVentas = $("periodosVentas");
 
 let vista = "chats";        // chats | borradores | prompt | conversacion
 let telActual = null;
@@ -1642,6 +1689,80 @@ async function alternarSeguimientos() {
   }
 }
 
+let diasVentas = 30;
+
+function pesos(n) {
+  return "$" + Math.round(n || 0).toLocaleString("es-AR");
+}
+
+async function cargarVentas() {
+  contenidoVentas.innerHTML = '<p class="vacio">Calculando…</p>';
+  try {
+    const d = await pedir("/panel/datos/ventas?dias=" + diasVentas);
+    const r = d.resumen;
+    const kpis = [
+      [r.contactos, "contactos que escribieron"],
+      [r.compradores + " (" + r.conversion + "%)", "compraron"],
+      [pesos(r.monto), "vendido por WhatsApp"],
+      [pesos(r.ticket_promedio), "ticket promedio"],
+      [r.dias_hasta_comprar === null ? "—" : r.dias_hasta_comprar + " días", "de la charla a la compra"],
+    ].map(([n, l]) => `<div class="kpi"><div class="num">${escapar(String(n))}</div><div class="lbl">${escapar(l)}</div></div>`).join("");
+
+    const embudoHtml = d.embudo.map(e => `
+      <div class="embudo-fila ${escapar(e.clave)}">
+        <div>${escapar(e.nombre)}</div>
+        <div class="embudo-barra"><div style="width:${Math.max(e.porcentaje, 0)}%"></div></div>
+        <div class="cant"><b>${e.cantidad}</b> · ${e.porcentaje}%</div>
+      </div>`).join("");
+
+    const recontactar = d.recontactar.length
+      ? `<table class="tabla-ventas"><thead><tr><th>Cliente</th><th>Qué preguntó</th><th>Último mensaje</th><th></th></tr></thead><tbody>${
+          d.recontactar.map(x => `<tr>
+            <td><b>${escapar(x.nombre || x.telefono)}</b>${x.pedido_sin_pagar ? '<br><span class="etiqueta cliente">pedido #' + escapar(String(x.pedido_sin_pagar)) + " sin pagar</span>" : ""}</td>
+            <td>${escapar(x.pregunta)}</td>
+            <td>${fecha(x.ultimo_en)}</td>
+            <td><button type="button" class="borrar" style="color:var(--azul)" onclick="irAlChat('${escapar(x.telefono)}')">Ver chat</button></td>
+          </tr>`).join("")}</tbody></table>`
+      : '<p class="vacio" style="padding:18px">Nadie para recontactar en los últimos 7 días.</p>';
+
+    const ventas = d.ventas.length
+      ? `<table class="tabla-ventas"><thead><tr><th>Fecha</th><th>Cliente</th><th>Pedido</th><th>Productos</th><th style="text-align:right">Total</th><th></th></tr></thead><tbody>${
+          d.ventas.map(v => `<tr>
+            <td>${escapar(fechaCorta(v.fecha))}</td>
+            <td>${escapar(v.nombre || v.telefono)}</td>
+            <td>#${escapar(String(v.numero || ""))}</td>
+            <td>${escapar(v.productos.join(" · "))}</td>
+            <td class="monto">${pesos(v.total)}</td>
+            <td><button type="button" class="borrar" style="color:var(--azul)" onclick="irAlChat('${escapar(v.telefono)}')">Ver chat</button></td>
+          </tr>`).join("")}</tbody></table>`
+      : '<p class="vacio" style="padding:18px">Todavía no hay ventas atribuidas en este período.</p>';
+
+    const top = d.top_productos.length
+      ? d.top_productos.map(t => `<div>${t.cantidad} × ${escapar(t.nombre)}</div>`).join("")
+      : '<div class="ventas-nota">Sin ventas en el período.</div>';
+
+    contenidoVentas.innerHTML = `
+      ${d.pedidos_listos ? "" : '<div class="ejemplo-card">⏳ Los pedidos de Tienda Nube se están cargando: las ventas pueden aparecer en 0 por un minuto.</div>'}
+      <div class="kpis">${kpis}</div>
+      <div class="ejemplo-card"><div class="pregunta"><b>Embudo · ${escapar(fechaCorta(d.desde))} al ${escapar(fechaCorta(d.hasta))}</b></div>${embudoHtml}
+        <p class="ventas-nota">"Preguntaron cómo comprar" se detecta por palabras (pago, cuotas, transferencia, envío, retiro, reservar, "lo quiero"), sin contar consultas de posventa.</p></div>
+      <div class="ejemplo-card"><div class="pregunta"><b>Para recontactar · preguntaron cómo comprar en los últimos 7 días y no compraron</b></div>${recontactar}</div>
+      <div class="ejemplo-card"><div class="pregunta"><b>Ventas atribuidas a WhatsApp</b></div>${ventas}
+        <p class="ventas-nota">Si compró con otro celular (el de un familiar, por ejemplo) la venta no se puede atribuir: el número real puede ser algo mayor.</p></div>
+      <div class="ejemplo-card"><div class="pregunta"><b>Lo más vendido por WhatsApp</b></div>${top}</div>`;
+  } catch (e) {
+    contenidoVentas.innerHTML = '<p class="vacio">' + escapar(e.message) + "</p>";
+  }
+}
+
+periodosVentas.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-dias]");
+  if (!b) return;
+  periodosVentas.querySelectorAll("button").forEach(x => x.classList.toggle("activo", x === b));
+  diasVentas = Number(b.dataset.dias);
+  cargarVentas();
+});
+
 function irAlChat(telefono) {
   const btn = document.querySelector('.nav-btn[data-vista="chats"]');
   if (btn) btn.click();
@@ -1894,13 +2015,14 @@ navLateral.addEventListener("click", (e) => {
   navLateral.querySelectorAll(".nav-btn[data-vista]").forEach(b => b.classList.remove("activa"));
   boton.classList.add("activa");
   vista = boton.dataset.vista;
-  app.classList.toggle("vista-secundaria", vista === "borradores" || vista === "prompt" || vista === "ejemplos" || vista === "seguimientos" || vista === "tendencias" || vista === "novedades");
+  app.classList.toggle("vista-secundaria", vista === "borradores" || vista === "prompt" || vista === "ejemplos" || vista === "seguimientos" || vista === "tendencias" || vista === "novedades" || vista === "ventas");
   if (vista !== "conversacion") cerrarChat();
   if (vista === "prompt" && !promptCargado) cargarPrompt().catch(e => aviso(e.message, "error"));
   if (vista === "ejemplos") cargarEjemplos();
   if (vista === "seguimientos") cargarSeguimientos();
   if (vista === "tendencias") cargarTendencias();
   if (vista === "novedades") cargarNovedades();
+  if (vista === "ventas") cargarVentas();
   refrescar();
 });
 
@@ -1913,6 +2035,13 @@ async function refrescar(forzarAbajo) {
   if (document.hidden) return;
   punto.classList.add("on");
   try {
+    vistaVentas.style.display = vista === "ventas" ? "flex" : "none";
+    if (vista === "ventas") {
+      // Como los seguimientos: se calcula al entrar o al cambiar el periodo, no cada 4 s.
+      [panelPrincipal, vistaBorradores, vistaPrompt, vistaEjemplos, vistaSeguimientos, vistaTendencias, vistaNovedades]
+        .forEach(v => { v.style.display = "none"; });
+      return;
+    }
     if (vista === "borradores") {
       panelPrincipal.style.display = "none";
       vistaBorradores.style.display = "flex";
