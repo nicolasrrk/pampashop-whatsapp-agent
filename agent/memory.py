@@ -567,9 +567,21 @@ async def resolver_escalado(telefono: str) -> bool:
         return True
 
 
-def nombre_para_mostrar(nombre_manual: str | None, nombre_whatsapp: str | None) -> str:
-    """El nombre a mostrar de un contacto: el puesto a mano, si no el de WhatsApp, si no vacio."""
-    return (nombre_manual or nombre_whatsapp or "").strip()
+def nombre_para_mostrar(nombre_manual: str | None, nombre_whatsapp: str | None, telefono: str = "") -> str:
+    """
+    El nombre a mostrar de un contacto: el puesto a mano; si no, el de sus compras en
+    Tienda Nube (nombre real, el que tambien usa Pampi para saludar); si no, el del
+    perfil de WhatsApp (que puede ser un apodo o "G" con un emoji); si no, vacio.
+    """
+    if nombre_manual and nombre_manual.strip():
+        return nombre_manual.strip()
+    if telefono:
+        from agent import clientes  # import tardio: clientes depende de tools, que depende de memory
+
+        de_tiendanube = clientes.nombre_tiendanube(telefono)
+        if de_tiendanube:
+            return de_tiendanube
+    return (nombre_whatsapp or "").strip()
 
 
 async def guardar_nombre_manual(telefono: str, nombre: str) -> bool:
@@ -595,7 +607,9 @@ async def obtener_nombres(telefonos: list[str]) -> dict[str, str]:
         return {}
     async with async_session() as session:
         resultado = await session.execute(select(Lead).where(Lead.telefono.in_(telefonos)))
-        nombres = {l.telefono: nombre_para_mostrar(l.nombre_manual, l.nombre_whatsapp) for l in resultado.scalars()}
+        nombres = {
+            l.telefono: nombre_para_mostrar(l.nombre_manual, l.nombre_whatsapp, l.telefono) for l in resultado.scalars()
+        }
     return {t: n for t, n in nombres.items() if n}
 
 

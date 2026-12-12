@@ -637,7 +637,9 @@ def _limpiar_texto_interno(texto: str) -> str:
     texto = _TERCERA_PERSONA.sub(segunda_persona, texto)
     texto = re.sub(
         r"\b(?:te la|te lo|lo|la) reservo mentalmente\b",
-        lambda m: "Te lo separo" if m.group(0)[0].isupper() else "te lo separo",
+        # "Lo tengo en cuenta" y no "te lo separo": el prompt le prohibe a Pampi
+        # prometer reservas, que solo puede confirmar una persona del equipo.
+        lambda m: "Lo tengo en cuenta" if m.group(0)[0].isupper() else "lo tengo en cuenta",
         texto,
         flags=re.I,
     )

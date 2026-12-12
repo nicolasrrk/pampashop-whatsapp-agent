@@ -45,7 +45,7 @@ _CAMPOS = (
 _PAGOS_VALIDOS = {"paid", "partially_paid", "partially_refunded", "pending", "authorized"}
 
 # Subirla cuando cambia lo que se guarda de cada pedido: fuerza a bajar todo de nuevo.
-_VERSION_COPIA = 2
+_VERSION_COPIA = 3
 
 _pedidos: dict[int, dict] = {}            # id de pedido -> pedido compacto
 _indice: dict[str, list[int]] = {}        # telefono normalizado -> ids de pedidos
@@ -98,6 +98,14 @@ def _primer_nombre(p: dict) -> str:
     return primero.capitalize() if primero.isalpha() else ""
 
 
+def _nombre_completo(p: dict) -> str:
+    """Nombre y apellido del pedido, para mostrar en el panel ("GENESIS FARRERA" -> "Genesis Farrera")."""
+    nombre = " ".join((p.get("contact_name") or (p.get("customer") or {}).get("name") or "").split())
+    if nombre.isupper() or nombre.islower():
+        nombre = nombre.title()
+    return nombre[:120]
+
+
 def _compactar(p: dict) -> dict:
     productos = []
     for item in p.get("products") or []:
@@ -116,6 +124,7 @@ def _compactar(p: dict) -> dict:
         "pago": p.get("payment_status"),
         "envio": p.get("shipping_status"),
         "nombre": _primer_nombre(p),
+        "nombre_completo": _nombre_completo(p),
         "productos": productos,
         "telefonos": sorted(_telefonos_del_pedido(p)),
     }
@@ -270,6 +279,11 @@ def pedidos_de(telefono: str) -> list[dict]:
     if not clave:
         return []
     return [_pedidos[i] for i in _indice.get(clave, [])]
+
+
+def nombre_tiendanube(telefono: str) -> str:
+    """Nombre y apellido con el que ese celular compro en Tienda Nube (el pedido mas nuevo), o ""."""
+    return next((p.get("nombre_completo") or "" for p in pedidos_de(telefono) if p.get("nombre_completo")), "")
 
 
 def _compras(telefono: str) -> list[dict]:

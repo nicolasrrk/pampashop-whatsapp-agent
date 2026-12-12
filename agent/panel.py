@@ -95,7 +95,7 @@ async def datos_leads(request: Request, limite: int = Query(50, ge=1, le=200)):
             "veces_contactado": lead.veces_contactado,
             "escalado": lead.escalado,
             "bot_activo": lead.bot_activo,
-            "nombre": nombre_para_mostrar(lead.nombre_manual, lead.nombre_whatsapp),
+            "nombre": nombre_para_mostrar(lead.nombre_manual, lead.nombre_whatsapp, lead.telefono),
             "nombre_manual": lead.nombre_manual or "",
             "actualizado_en": lead.actualizado_en.isoformat() if lead.actualizado_en else None,
             "cliente": clientes.etiqueta(lead.telefono),
@@ -332,7 +332,7 @@ async def descargar_contactos(request: Request, todos: bool = Query(False)):
     leads = await listar_leads(limite=100000)
     tarjetas = []
     for lead in leads:
-        nombre = nombre_para_mostrar(lead.nombre_manual, lead.nombre_whatsapp)
+        nombre = nombre_para_mostrar(lead.nombre_manual, lead.nombre_whatsapp, lead.telefono)
         digitos = "".join(c for c in lead.telefono if c.isdigit())
         if not digitos or lead.telefono != digitos:
             continue  # identificadores que no son un numero de telefono (no se pueden agendar)
