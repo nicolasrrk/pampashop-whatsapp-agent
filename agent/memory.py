@@ -142,6 +142,12 @@ class Lead(Base):
     ultimo_aviso_escalado: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None
     )
+    # Desde cuando esta esperando a una persona la derivacion actual (la primera de esta
+    # tanda). Se borra al marcarla atendida o reactivar al bot. Lo usa agent/demoras.py.
+    # None en las escaladas de antes de esta columna: esas no generan recordatorio.
+    escalado_desde: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    # Cuando se mando el recordatorio de "derivacion sin respuesta" (uno por espera).
+    aviso_demora_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     # Nombre del perfil de WhatsApp: lo manda Meta con cada mensaje y lo eligio el propio
     # cliente (puede ser un apodo, un emoji o venir vacio).
     nombre_whatsapp: Mapped[str | None] = mapped_column(String(120), nullable=True, default=None)
@@ -283,6 +289,8 @@ _COLUMNAS_NUEVAS = [
     ("mensajes", "fotos_json", {"postgresql": "TEXT", "*": "TEXT"}, ""),
     ("leads", "nombre_whatsapp", {"postgresql": "VARCHAR(120)", "*": "VARCHAR(120)"}, ""),
     ("leads", "nombre_manual", {"postgresql": "VARCHAR(120)", "*": "VARCHAR(120)"}, ""),
+    ("leads", "escalado_desde", {"postgresql": "TIMESTAMP WITH TIME ZONE", "*": "TIMESTAMP"}, ""),
+    ("leads", "aviso_demora_en", {"postgresql": "TIMESTAMP WITH TIME ZONE", "*": "TIMESTAMP"}, ""),
 ]
 
 
@@ -503,6 +511,9 @@ async def marcar_escalado(telefono: str, motivo: str = "", origen: str = ""):
     async with async_session() as session:
         lead = await session.get(Lead, telefono)
         if lead is not None:
+            if not lead.escalado or lead.escalado_desde is None:
+                lead.escalado_desde = ahora()  # empieza una espera nueva
+                lead.aviso_demora_en = None
             lead.escalado = True
             lead.ultimo_aviso_escalado = ahora()
             lead.actualizado_en = ahora()
@@ -541,6 +552,8 @@ async def reactivar_lead(telefono: str):
         lead = await session.get(Lead, telefono)
         if lead is not None:
             lead.escalado = False
+            lead.escalado_desde = None
+            lead.aviso_demora_en = None
             lead.actualizado_en = ahora()
             await session.commit()
 
@@ -563,8 +576,80 @@ async def resolver_escalado(telefono: str) -> bool:
         if lead is None:
             return False
         lead.escalado = False
+        lead.escalado_desde = None
+        lead.aviso_demora_en = None
         await session.commit()
         return True
+
+
+def _con_zona(momento: datetime | None) -> datetime | None:
+    """SQLite devuelve las fechas sin zona aunque se guarden en UTC: se la agrega."""
+    if momento is not None and momento.tzinfo is None:
+        return momento.replace(tzinfo=timezone.utc)
+    return momento
+
+
+async def derivaciones_sin_respuesta(espera: timedelta) -> list[dict]:
+    """
+    Derivaciones que llevan mas de "espera" sin que nadie del equipo conteste desde el
+    panel y sin recordatorio mandado por esa espera.
+
+    "Esperando desde" = la primera derivacion posterior a la ultima respuesta del equipo
+    (y dentro de la tanda actual, escalado_desde). Asi, si el equipo contesto y despues
+    el cliente vuelve a pedir una persona, la espera cuenta desde ese pedido nuevo.
+    Una respuesta por fuera del panel (el celular del local, una llamada) no se ve:
+    para esos casos esta el boton "Marcar atendido".
+    """
+    resultado = []
+    async with async_session() as session:
+        leads = (
+            await session.execute(select(Lead).where(Lead.escalado.is_(True), Lead.escalado_desde.is_not(None)))
+        ).scalars().all()
+        for lead in leads:
+            desde = _con_zona(lead.escalado_desde)
+            ultima_respuesta = _con_zona(
+                await session.scalar(
+                    select(func.max(Mensaje.timestamp)).where(
+                        Mensaje.telefono == lead.telefono, Mensaje.remitente == "humano"
+                    )
+                )
+            )
+            condiciones = [Escalacion.telefono == lead.telefono, Escalacion.creado_en >= desde]
+            if ultima_respuesta is not None:
+                condiciones.append(Escalacion.creado_en > ultima_respuesta)
+            derivaciones = (
+                await session.execute(select(Escalacion).where(*condiciones).order_by(Escalacion.creado_en))
+            ).scalars().all()
+            if not derivaciones:
+                continue  # el equipo ya contesto despues de la ultima derivacion
+            esperando_desde = _con_zona(derivaciones[0].creado_en)
+            aviso = _con_zona(lead.aviso_demora_en)
+            if ahora() - esperando_desde < espera or (aviso is not None and aviso >= esperando_desde):
+                continue
+            ultimo_cliente = await session.scalar(
+                select(Mensaje.content)
+                .where(Mensaje.telefono == lead.telefono, Mensaje.role == "user")
+                .order_by(Mensaje.timestamp.desc())
+                .limit(1)
+            )
+            resultado.append(
+                {
+                    "telefono": lead.telefono,
+                    "esperando_desde": esperando_desde,
+                    "motivo": derivaciones[-1].motivo,
+                    "ultimo_mensaje": ultimo_cliente or lead.ultimo_mensaje or "",
+                }
+            )
+    return resultado
+
+
+async def marcar_aviso_demora(telefono: str) -> None:
+    """Registra que ya se mando el recordatorio de esta espera (para no repetirlo)."""
+    async with async_session() as session:
+        lead = await session.get(Lead, telefono)
+        if lead is not None:
+            lead.aviso_demora_en = ahora()
+            await session.commit()
 
 
 def nombre_para_mostrar(nombre_manual: str | None, nombre_whatsapp: str | None, telefono: str = "") -> str:
