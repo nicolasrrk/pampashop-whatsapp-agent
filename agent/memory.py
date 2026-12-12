@@ -177,6 +177,34 @@ class Ejemplo(Base):
     creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=ahora)
 
 
+class Mejora(Base):
+    """
+    Una propuesta de la revision nocturna (agent/revision.py), pendiente de que una
+    persona la apruebe o la descarte desde el panel.
+
+    - tipo "regla": cambia como responde Pampi. Aprobada, se suma al prompt en el bloque
+      "Correcciones aprobadas" (brain._bloque_correcciones) hasta que alguien la quite.
+    - tipo "tarea": algo que tiene que hacer el equipo (cargar un dato en Tienda Nube,
+      definir una politica). Aprobarla la deja como "hecha".
+
+    estado: pendiente | aprobada | descartada | hecha | quitada
+    """
+
+    __tablename__ = "mejoras"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    fecha: Mapped[str] = mapped_column(String(10), index=True)  # dia revisado, AAAA-MM-DD
+    tipo: Mapped[str] = mapped_column(String(10))
+    gravedad: Mapped[str] = mapped_column(String(10), default="media")
+    titulo: Mapped[str] = mapped_column(Text)
+    problema: Mapped[str] = mapped_column(Text, default="")
+    propuesta: Mapped[str] = mapped_column(Text)
+    telefonos_json: Mapped[str] = mapped_column(Text, default="[]")  # charlas donde se vio
+    estado: Mapped[str] = mapped_column(String(12), default="pendiente", index=True)
+    creado_en: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=ahora)
+    resuelto_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+
+
 class Seguimiento(Base):
     """
     Cada vez que el bot evaluo escribirle a un cliente que consulto y no compro (ver
@@ -1103,6 +1131,103 @@ async def guardar_ejemplo(mensaje_id: int | None, pregunta: str, respuesta: str)
         await session.commit()
         await session.refresh(ejemplo)
         return ejemplo.id
+
+
+# ── Mejoras de la revision nocturna ────────────────────────────────────────
+
+MAX_REGLAS_APROBADAS = 25  # van al prompt de CADA mensaje: que no crezca sin control
+
+
+def mejora_a_dict(m: "Mejora") -> dict:
+    return {
+        "id": m.id,
+        "fecha": m.fecha,
+        "tipo": m.tipo,
+        "gravedad": m.gravedad,
+        "titulo": m.titulo,
+        "problema": m.problema,
+        "propuesta": m.propuesta,
+        "telefonos": json.loads(m.telefonos_json or "[]"),
+        "estado": m.estado,
+        "creado_en": m.creado_en.isoformat() if m.creado_en else None,
+        "resuelto_en": m.resuelto_en.isoformat() if m.resuelto_en else None,
+    }
+
+
+async def guardar_mejoras(fecha: str, mejoras: list[dict]) -> int:
+    async with async_session() as session:
+        for m in mejoras:
+            session.add(
+                Mejora(
+                    fecha=fecha,
+                    tipo=m["tipo"],
+                    gravedad=m.get("gravedad") or "media",
+                    titulo=m["titulo"],
+                    problema=m.get("problema") or "",
+                    propuesta=m["propuesta"],
+                    telefonos_json=json.dumps(m.get("telefonos") or []),
+                    estado="pendiente",
+                    creado_en=ahora(),
+                )
+            )
+        await session.commit()
+    return len(mejoras)
+
+
+async def listar_mejoras(estados: list[str], limite: int = 200) -> list["Mejora"]:
+    async with async_session() as session:
+        resultado = await session.execute(
+            select(Mejora).where(Mejora.estado.in_(estados)).order_by(Mejora.id.desc()).limit(limite)
+        )
+        return list(resultado.scalars().all())
+
+
+async def mejoras_recientes(dias: int = 30) -> list["Mejora"]:
+    """Todo lo propuesto en los ultimos dias (para que la revision no repita propuestas)."""
+    async with async_session() as session:
+        resultado = await session.execute(
+            select(Mejora).where(Mejora.creado_en >= ahora() - timedelta(days=dias)).order_by(Mejora.id.desc())
+        )
+        return list(resultado.scalars().all())
+
+
+async def resolver_mejora(mejora_id: int, accion: str, texto: str | None = None) -> "Mejora":
+    """
+    aprobar (regla -> aprobada, tarea -> hecha), descartar, o quitar (una regla aprobada
+    deja de ir al prompt). Con "texto" se guarda la propuesta editada antes de aprobar.
+    """
+    async with async_session() as session:
+        m = await session.get(Mejora, mejora_id)
+        if m is None:
+            raise LookupError("No existe esa mejora")
+        if accion == "aprobar":
+            if m.estado != "pendiente":
+                raise ValueError("Esa mejora ya se resolvió")
+            if texto is not None and texto.strip():
+                m.propuesta = texto.strip()
+            if m.tipo == "regla":
+                activas = await session.scalar(
+                    select(func.count()).select_from(Mejora).where(Mejora.tipo == "regla", Mejora.estado == "aprobada")
+                )
+                if activas >= MAX_REGLAS_APROBADAS:
+                    raise ValueError(f"Ya hay {MAX_REGLAS_APROBADAS} reglas activas. Quitá alguna para sumar otra.")
+                m.estado = "aprobada"
+            else:
+                m.estado = "hecha"
+        elif accion == "descartar":
+            if m.estado != "pendiente":
+                raise ValueError("Esa mejora ya se resolvió")
+            m.estado = "descartada"
+        elif accion == "quitar":
+            if m.estado != "aprobada":
+                raise ValueError("Solo se puede quitar una regla activa")
+            m.estado = "quitada"
+        else:
+            raise ValueError("Acción desconocida")
+        m.resuelto_en = ahora()
+        await session.commit()
+        await session.refresh(m)
+        return m
 
 
 async def listar_ejemplos(limite: int = MAX_EJEMPLOS) -> list[Ejemplo]:

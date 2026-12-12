@@ -13,6 +13,7 @@ borradores cuando MODO_ENVIO=borrador. Aprobar SI envia un WhatsApp real: es la 
 operacion que scripts/bandeja.py, con los mismos pasos y en el mismo orden.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from datetime import date, datetime
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
-from agent import clientes, embudo
+from agent import clientes, embudo, revision
 from agent.brain import cargar_system_prompt
 from agent.envio_fotos import enviar_fotos, nota_de_fotos
 from agent.informes import resumen_a_xlsx, texto_resumen
@@ -40,6 +41,10 @@ from agent.memory import (
     marcar_borrador,
     mensaje_cliente_previo,
     MAX_EJEMPLOS,
+    MAX_REGLAS_APROBADAS,
+    listar_mejoras,
+    mejora_a_dict,
+    resolver_mejora,
     nombre_para_mostrar,
     obtener_config,
     obtener_conversacion_completa,
@@ -572,6 +577,61 @@ async def accion_ejemplo(request: Request, cuerpo: dict = Body(default={})):
     return {"ok": True, "id": ejemplo_id}
 
 
+# Las corridas manuales de la revision quedan referenciadas aca: una tarea de asyncio sin
+# referencia la puede limpiar el recolector de basura antes de que termine.
+_revisiones_manuales: set = set()
+
+
+@router.get("/datos/mejoras")
+async def datos_mejoras(request: Request):
+    """Seccion Mejoras: ultima revision nocturna, propuestas pendientes y reglas activas."""
+    _verificar(request)
+    pendientes = [mejora_a_dict(m) for m in await listar_mejoras(["pendiente"])]
+    reglas = [mejora_a_dict(m) for m in await listar_mejoras(["aprobada"])]
+    nombres = await obtener_nombres(list({t for m in pendientes for t in m["telefonos"]}))
+    for m in pendientes:
+        m["chats"] = [{"telefono": t, "nombre": nombres.get(t, "")} for t in m["telefonos"]]
+    orden = {"alta": 0, "media": 1, "baja": 2}
+    pendientes.sort(key=lambda m: (orden.get(m["gravedad"], 3), -m["id"]))
+    return {
+        "ultima": await revision.ultima_revision(),
+        "en_curso": revision.en_curso(),
+        "pendientes": pendientes,
+        "reglas": reglas,
+        "max_reglas": MAX_REGLAS_APROBADAS,
+    }
+
+
+@router.post("/accion/mejora/{mejora_id}")
+async def accion_mejora(mejora_id: int, request: Request, cuerpo: dict = Body(default={})):
+    """aprobar (con el texto editado, si vino), descartar o quitar una mejora."""
+    _verificar(request)
+    accion = cuerpo.get("accion")
+    texto = cuerpo.get("texto") if isinstance(cuerpo.get("texto"), str) else None
+    try:
+        m = await resolver_mejora(mejora_id, accion, texto)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    logger.info(f"Mejora {mejora_id} ({m.tipo}): {accion} desde el panel -> {m.estado}")
+    return {"ok": True, "estado": m.estado}
+
+
+@router.post("/accion/revision")
+async def accion_revision(request: Request):
+    """Corre la revision de las charlas de hoy ahora, en segundo plano (tarda 1 o 2 minutos)."""
+    _verificar(request)
+    if revision.en_curso():
+        raise HTTPException(status_code=409, detail="Ya hay una revisión en curso")
+    from agent.brain import hoy_argentina
+
+    tarea = asyncio.create_task(revision.revisar_dia(hoy_argentina()))
+    _revisiones_manuales.add(tarea)
+    tarea.add_done_callback(_revisiones_manuales.discard)
+    return {"ok": True}
+
+
 @router.post("/accion/ejemplo/{ejemplo_id}/borrar")
 async def accion_ejemplo_borrar(ejemplo_id: int, request: Request):
     _verificar(request)
@@ -979,6 +1039,30 @@ PAGINA = """<!doctype html>
   .ventas-nota { font-size:11.5px; color:var(--tenue); margin:8px 0 0; line-height:1.5; }
   @media (max-width:700px) { .embudo-fila { grid-template-columns:120px 1fr 70px; } }
 
+  /* ── Mejoras (revision nocturna) ── */
+  .mejora-card { border-left:4px solid var(--borde); }
+  .mejora-card.alta { border-left-color:var(--alerta); }
+  .mejora-card.media { border-left-color:#e0a800; }
+  .mejora-card.baja { border-left-color:var(--azul); }
+  .mejora-tags { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:6px; font-size:11px; }
+  .mejora-tag { font-weight:700; text-transform:uppercase; letter-spacing:.4px; padding:2px 8px;
+    border-radius:999px; background:var(--superficie); color:var(--suave); }
+  .mejora-tag.regla { background:var(--azul); color:#fff; }
+  .mejora-titulo { font-weight:800; font-size:14.5px; margin-bottom:6px; }
+  .mejora-card textarea { width:100%; min-height:74px; box-sizing:border-box; font:inherit; font-size:13px;
+    border:1px solid var(--borde); border-radius:10px; padding:8px 10px; background:var(--app); color:inherit; resize:vertical; }
+  .mejora-botones { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center; }
+  .mejora-botones button { border:1px solid var(--borde); background:var(--panel); color:var(--suave);
+    border-radius:999px; padding:6px 13px; font-size:12.5px; font-weight:700; cursor:pointer; font-family:inherit; }
+  .mejora-botones button.ok { background:var(--verde); border-color:var(--verde); color:#fff; }
+  .mejora-botones button.chat { color:var(--azul); }
+  .mejora-botones button:disabled { opacity:.5; cursor:default; }
+  .regla-activa { display:flex; gap:10px; align-items:flex-start; padding:8px 0; border-bottom:1px solid var(--borde); font-size:13px; }
+  .regla-activa:last-child { border-bottom:0; }
+  .regla-activa div { flex:1; white-space:pre-wrap; }
+  .regla-activa button { border:1px solid var(--borde); background:none; color:var(--alerta); border-radius:999px;
+    padding:3px 10px; font-size:11.5px; cursor:pointer; font-family:inherit; }
+
   /* ── Ejemplos del equipo ── */
   .btn-ejemplo { background:none; border:0; cursor:pointer; font-size:12px; line-height:1;
     opacity:.5; padding:0 3px; vertical-align:baseline; }
@@ -1069,6 +1153,7 @@ PAGINA = """<!doctype html>
       <button class="nav-btn" data-vista="tendencias">👗 <span class="txt">Tendencias</span></button>
       <button class="nav-btn" data-vista="seguimientos">🔔 <span class="txt">Seguimientos</span></button>
       <button class="nav-btn" data-vista="ventas">💰 <span class="txt">Ventas</span></button>
+      <button class="nav-btn" data-vista="mejoras">🛠️ <span class="txt">Mejoras</span></button>
       <a class="nav-btn" id="linkMetricas" href="#">📊 <span class="txt">Métricas</span></a>
       <button class="nav-btn" id="btnTema" type="button" data-tema-btn onclick="alternarTema()">&#127769; <span class="txt">Modo oscuro</span></button>
       <a class="nav-btn" id="linkContactos" href="/panel/descargar/contactos.vcf" title="Descarga los contactos con nombre para agendarlos en el celular o en Google Contactos">👤 <span class="txt">Exportar contactos</span></a>
@@ -1154,6 +1239,17 @@ PAGINA = """<!doctype html>
       <button type="button" data-dias="90">90 días</button>
     </div>
     <div id="contenidoVentas"><p class="vacio">Cargando…</p></div>
+  </div>
+
+  <div class="vista-ejemplos" id="vistaMejoras">
+    <div class="prompt-header"><h2>Mejoras</h2><span class="prompt-pill mostrar" id="contadorMejoras"></span></div>
+    <p class="prompt-ayuda">
+      Cada noche, a las 23:30, la IA lee las charlas del día y propone mejoras. Nada cambia solo: una
+      <b>regla</b> aprobada se suma a las instrucciones de Pampi (y se puede quitar cuando quieras); una
+      <b>tarea</b> es algo para el equipo, como cargar un dato en Tienda Nube. Antes de aprobar una regla
+      podés editar el texto.
+    </p>
+    <div id="contenidoMejoras"><p class="vacio">Cargando…</p></div>
   </div>
 
   <div class="vista-ejemplos" id="vistaEjemplos">
@@ -1263,6 +1359,7 @@ const vistaTendencias = $("vistaTendencias"), textoTendencias = $("textoTendenci
 const vistaNovedades = $("vistaNovedades"), listaNovedades = $("listaNovedades"), contadorNovedades = $("contadorNovedades");
 const vistaSeguimientos = $("vistaSeguimientos"), listaSeguimientos = $("listaSeguimientos"), btnSeguimientos = $("btnSeguimientos");
 const vistaVentas = $("vistaVentas"), contenidoVentas = $("contenidoVentas"), periodosVentas = $("periodosVentas");
+const vistaMejoras = $("vistaMejoras"), contenidoMejoras = $("contenidoMejoras"), contadorMejoras = $("contadorMejoras");
 
 let vista = "chats";        // chats | borradores | prompt | conversacion
 let telActual = null;
@@ -1287,9 +1384,17 @@ const inicialesDe = (nombre, tel) => {
 };
 const estaAbajo = (el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
 
+// La base guarda las horas en UTC y SQLite las devuelve sin zona ("2026-12-12T13:20:24").
+// new Date() toma un texto sin zona como hora LOCAL, y mostraba todo 3 horas adelantado:
+// si no trae zona, es UTC.
+function aFecha(iso) {
+  if (typeof iso === "string" && iso.includes("T") && !/([zZ]|[+-]\\d\\d:?\\d\\d)$/.test(iso)) return new Date(iso + "Z");
+  return new Date(iso);
+}
+
 function fecha(iso) {
   if (!iso) return "";
-  const d = new Date(iso), hoy = new Date();
+  const d = aFecha(iso), hoy = new Date();
   const hora = d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" });
   if (d.toDateString() === hoy.toDateString()) return hora;
   const ayer = new Date(hoy); ayer.setDate(hoy.getDate() - 1);
@@ -1330,7 +1435,7 @@ async function pedir(ruta, opciones) {
 // "hoy", igual que ya hace fecha() para las etiquetas "ayer"/hora de cada chat.
 
 function diaLocal(d) {
-  const dt = d instanceof Date ? d : new Date(d);
+  const dt = d instanceof Date ? d : aFecha(d);
   const y = dt.getFullYear(), m = String(dt.getMonth() + 1).padStart(2, "0"), day = String(dt.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 }
@@ -1763,6 +1868,94 @@ periodosVentas.addEventListener("click", (e) => {
   cargarVentas();
 });
 
+let esperaRevision = null;
+
+async function cargarMejoras() {
+  try {
+    const d = await pedir("/panel/datos/mejoras");
+    contadorMejoras.textContent = d.pendientes.length ? d.pendientes.length + " pendientes" : "al día";
+    const u = d.ultima;
+    const ultima = u
+      ? `<div class="ejemplo-card">
+          <div class="pregunta"><b>Última revisión · ${escapar(fechaCorta(u.fecha))}</b></div>
+          <div class="respuesta">${escapar(u.resumen || "")}</div>
+          <p class="ventas-nota">${u.charlas} charlas revisadas · ${u.mejoras} propuestas · costo US$ ${Number(u.costo_usd || 0).toFixed(2)}${u.error ? " · ⚠️ " + escapar(u.error) : ""}</p>
+          <div class="mejora-botones"><button type="button" id="btnRevisarAhora" ${d.en_curso ? "disabled" : ""}>${d.en_curso ? "Revisando… (1 o 2 minutos)" : "Revisar las charlas de hoy ahora"}</button></div>
+        </div>`
+      : `<div class="ejemplo-card"><div class="respuesta">Todavía no hubo ninguna revisión. La primera corre esta noche a las 23:30.</div>
+          <div class="mejora-botones"><button type="button" id="btnRevisarAhora" ${d.en_curso ? "disabled" : ""}>${d.en_curso ? "Revisando… (1 o 2 minutos)" : "Revisar las charlas de hoy ahora"}</button></div></div>`;
+
+    const pendientes = d.pendientes.length
+      ? d.pendientes.map(m => `
+        <div class="ejemplo-card mejora-card ${escapar(m.gravedad)}" data-id="${m.id}">
+          <div class="mejora-tags">
+            <span class="mejora-tag ${m.tipo === "regla" ? "regla" : ""}">${m.tipo === "regla" ? "Regla para Pampi" : "Tarea para el equipo"}</span>
+            <span class="mejora-tag">gravedad ${escapar(m.gravedad)}</span>
+            <span style="color:var(--tenue)">charlas del ${escapar(fechaCorta(m.fecha))}</span>
+          </div>
+          <div class="mejora-titulo">${escapar(m.titulo)}</div>
+          <div class="pregunta"><b>Qué pasó</b>${escapar(m.problema)}</div>
+          <div class="pregunta"><b>${m.tipo === "regla" ? "Regla propuesta (la podés editar)" : "Qué hacer"}</b></div>
+          ${m.tipo === "regla"
+            ? `<textarea>${escapar(m.propuesta)}</textarea>`
+            : `<div class="respuesta">${escapar(m.propuesta)}</div>`}
+          <div class="mejora-botones">
+            <button type="button" class="ok" data-accion="aprobar">${m.tipo === "regla" ? "Aprobar y aplicar" : "Marcar hecha"}</button>
+            <button type="button" data-accion="descartar">Descartar</button>
+            ${m.chats.map((c, i) => `<button type="button" class="chat" data-chat="${escapar(c.telefono)}">Ver chat${m.chats.length > 1 ? " " + (i + 1) : ""}${c.nombre ? " · " + escapar(c.nombre) : ""}</button>`).join("")}
+          </div>
+        </div>`).join("")
+      : '<p class="vacio" style="padding:18px">No hay propuestas pendientes.</p>';
+
+    const reglas = d.reglas.length
+      ? d.reglas.map(r => `<div class="regla-activa" data-id="${r.id}"><div>${escapar(r.propuesta)}</div><button type="button" data-accion="quitar">Quitar</button></div>`).join("")
+      : '<p class="ventas-nota">Todavía no hay reglas aprobadas.</p>';
+
+    contenidoMejoras.innerHTML = `${ultima}
+      ${pendientes}
+      <div class="ejemplo-card"><div class="pregunta"><b>Reglas activas · ${d.reglas.length} de ${d.max_reglas}</b></div>${reglas}
+        <p class="ventas-nota">Estas reglas se suman a las instrucciones de Pampi en cada mensaje. Quitar una no borra nada más.</p></div>`;
+
+    clearTimeout(esperaRevision);
+    if (d.en_curso && vista === "mejoras") esperaRevision = setTimeout(cargarMejoras, 8000);
+  } catch (e) {
+    contenidoMejoras.innerHTML = '<p class="vacio">' + escapar(e.message) + "</p>";
+  }
+}
+
+contenidoMejoras.addEventListener("click", async (e) => {
+  const boton = e.target.closest("button");
+  if (!boton) return;
+  if (boton.id === "btnRevisarAhora") {
+    boton.disabled = true;
+    try {
+      await pedir("/panel/accion/revision", { method: "POST" });
+      aviso("Revisando las charlas de hoy…");
+    } catch (err) { aviso(err.message, "error"); }
+    cargarMejoras();
+    return;
+  }
+  if (boton.dataset.chat) { irAlChat(boton.dataset.chat); return; }
+  const accion = boton.dataset.accion;
+  const fila = boton.closest("[data-id]");
+  if (!accion || !fila) return;
+  if (accion === "quitar" && !confirm("¿Quitar esta regla? Pampi deja de seguirla desde el próximo mensaje.")) return;
+  const area = fila.querySelector("textarea");
+  const cuerpo = { accion };
+  if (accion === "aprobar" && area) {
+    if (!area.value.trim()) { aviso("La regla no puede quedar vacía", "error"); return; }
+    cuerpo.texto = area.value;
+  }
+  boton.disabled = true;
+  try {
+    await pedir("/panel/accion/mejora/" + fila.dataset.id, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cuerpo),
+    });
+    aviso({ aprobar: area ? "Regla aplicada: Pampi la usa desde el próximo mensaje" : "Tarea marcada como hecha", descartar: "Propuesta descartada", quitar: "Regla quitada" }[accion]);
+  } catch (err) { aviso(err.message, "error"); }
+  cargarMejoras();
+});
+
 function irAlChat(telefono) {
   const btn = document.querySelector('.nav-btn[data-vista="chats"]');
   if (btn) btn.click();
@@ -2015,7 +2208,7 @@ navLateral.addEventListener("click", (e) => {
   navLateral.querySelectorAll(".nav-btn[data-vista]").forEach(b => b.classList.remove("activa"));
   boton.classList.add("activa");
   vista = boton.dataset.vista;
-  app.classList.toggle("vista-secundaria", vista === "borradores" || vista === "prompt" || vista === "ejemplos" || vista === "seguimientos" || vista === "tendencias" || vista === "novedades" || vista === "ventas");
+  app.classList.toggle("vista-secundaria", vista === "borradores" || vista === "prompt" || vista === "ejemplos" || vista === "seguimientos" || vista === "tendencias" || vista === "novedades" || vista === "ventas" || vista === "mejoras");
   if (vista !== "conversacion") cerrarChat();
   if (vista === "prompt" && !promptCargado) cargarPrompt().catch(e => aviso(e.message, "error"));
   if (vista === "ejemplos") cargarEjemplos();
@@ -2023,6 +2216,7 @@ navLateral.addEventListener("click", (e) => {
   if (vista === "tendencias") cargarTendencias();
   if (vista === "novedades") cargarNovedades();
   if (vista === "ventas") cargarVentas();
+  if (vista === "mejoras") cargarMejoras();
   refrescar();
 });
 
@@ -2036,7 +2230,8 @@ async function refrescar(forzarAbajo) {
   punto.classList.add("on");
   try {
     vistaVentas.style.display = vista === "ventas" ? "flex" : "none";
-    if (vista === "ventas") {
+    vistaMejoras.style.display = vista === "mejoras" ? "flex" : "none";
+    if (vista === "ventas" || vista === "mejoras") {
       // Como los seguimientos: se calcula al entrar o al cambiar el periodo, no cada 4 s.
       [panelPrincipal, vistaBorradores, vistaPrompt, vistaEjemplos, vistaSeguimientos, vistaTendencias, vistaNovedades]
         .forEach(v => { v.style.display = "none"; });

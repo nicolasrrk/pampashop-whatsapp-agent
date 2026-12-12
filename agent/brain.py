@@ -28,7 +28,7 @@ from dotenv import load_dotenv
 
 from agent import clientes
 from agent.escalacion import escalar_desde_agente
-from agent.memory import fotos_enviadas_desde, listar_ejemplos, obtener_config
+from agent.memory import fotos_enviadas_desde, listar_ejemplos, listar_mejoras, obtener_config
 from agent.tools import (
     buscar_productos_tienda_nube,
     comparar_con_fotos_del_catalogo,
@@ -363,6 +363,28 @@ async def _bloque_ejemplos() -> str:
     for i, e in enumerate(ejemplos, start=1):
         partes.append(f"\nEjemplo {i}\n" + (f"Cliente: {e.pregunta}\n" if e.pregunta else "") + f"Equipo: {e.respuesta}")
     return "\n".join(partes)
+
+
+async def _bloque_correcciones() -> str:
+    """
+    Las reglas que salieron de la revision nocturna y aprobo una persona desde el panel
+    (seccion Mejoras). Van despues del prompt principal: son mas nuevas y, si algo choca,
+    mandan ellas. Un fallo al leerlas nunca debe tumbar la respuesta.
+    """
+    try:
+        reglas = await listar_mejoras(["aprobada"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"No se pudieron leer las correcciones aprobadas: {e}")
+        return ""
+    reglas = [r for r in reversed(reglas) if r.tipo == "regla"]  # las mas viejas primero
+    if not reglas:
+        return ""
+    return (
+        "\n\n## Correcciones aprobadas por el equipo\n"
+        "Salen de revisar charlas reales y las aprobó una persona del equipo. Valen igual que "
+        "las reglas de arriba y, si alguna choca con algo de arriba, seguí la corrección.\n"
+        + "\n".join(f"- {r.propuesta}" for r in reglas)
+    )
 
 
 CLAVE_TENDENCIAS = "guia_tendencias"
@@ -791,6 +813,7 @@ async def generar_respuesta(
         await obtener_system_prompt_activo()
         + await _bloque_novedades()
         + await _bloque_tendencias()
+        + await _bloque_correcciones()
         + await _bloque_ejemplos()
     )
     # La ficha del cliente va en un bloque aparte, DESPUES del cacheado: cambia de un

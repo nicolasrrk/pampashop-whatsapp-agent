@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-from agent import catalogo, clientes, demoras, seguimiento
+from agent import catalogo, clientes, demoras, revision, seguimiento
 from agent.tools import estado_ip_allowlist
 from agent.envio_fotos import enviar_fotos, nota_de_fotos
 from agent.brain import (
@@ -128,10 +128,13 @@ async def lifespan(app: FastAPI):
     tarea_seguimiento = asyncio.create_task(seguimiento.mantener_activo(proveedor)) if proveedor else None
     # Recordatorio al equipo de derivaciones con mas de 1 h sin respuesta (agent/demoras.py).
     tarea_demoras = asyncio.create_task(demoras.mantener_activo())
+    # Revision nocturna de las charlas: propone mejoras para aprobar en el panel (agent/revision.py).
+    tarea_revision = asyncio.create_task(revision.mantener_activo())
 
     yield
 
     tarea_demoras.cancel()
+    tarea_revision.cancel()
     tarea_catalogo.cancel()
     tarea_clientes.cancel()
     if tarea_seguimiento:
