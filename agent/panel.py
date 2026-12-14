@@ -17,8 +17,9 @@ import asyncio
 import json
 import logging
 import os
+import unicodedata
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
@@ -88,11 +89,87 @@ def _verificar(request: Request) -> None:
 # ── Datos ────────────────────────────────────────────────────────────────────
 
 
+MAX_RESULTADOS_BUSQUEDA = 200
+
+
+def _sin_acentos(texto: str) -> str:
+    """Minusculas y sin tildes, para que "maria" encuentre a "María"."""
+    descompuesto = unicodedata.normalize("NFD", (texto or "").lower())
+    return "".join(c for c in descompuesto if not unicodedata.combining(c))
+
+
+def _palabras_de(busqueda: str) -> list[str]:
+    """
+    Lo que se escribio en el buscador, partido en palabras. Si es solo un telefono
+    ("+54 9 362 412-3456", "(362) 4123456") va como UN numero continuo, para no
+    encontrar telefonos que tengan esos pedazos sueltos en cualquier orden.
+    """
+    texto = _sin_acentos(busqueda).strip()
+    if texto and all(c.isdigit() or c in " +-()." for c in texto) and any(c.isdigit() for c in texto):
+        return ["".join(c for c in texto if c.isdigit())]
+    return texto.split()
+
+
+def _coincide(lead, palabras: list[str]) -> bool:
+    """
+    Cada palabra buscada tiene que aparecer en algun nombre del contacto (el puesto a
+    mano, el de Tienda Nube o el de WhatsApp). Las palabras que son numeros se buscan
+    en los digitos del telefono ("Juan 4567" = un Juan cuyo telefono tiene 4567).
+    """
+    nombres = _sin_acentos(" ".join([
+        lead.nombre_manual or "",
+        clientes.nombre_tiendanube(lead.telefono),
+        lead.nombre_whatsapp or "",
+    ]))
+    digitos_tel = "".join(c for c in lead.telefono if c.isdigit())
+    for palabra in palabras:
+        if palabra.isdigit():
+            if palabra not in digitos_tel:
+                return False
+        elif palabra not in nombres:
+            return False
+    return True
+
+
+def _dia_argentino(momento: datetime | None) -> str:
+    """AAAA-MM-DD en hora argentina. SQLite devuelve la hora UTC sin zona."""
+    if momento is None:
+        return ""
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    return momento.astimezone(ZONA_ARGENTINA).date().isoformat()
+
+
 @router.get("/datos/leads")
-async def datos_leads(request: Request, limite: int = Query(50, ge=1, le=200)):
-    """Lista de contactos, del que escribio mas recientemente al mas viejo."""
+async def datos_leads(
+    request: Request,
+    limite: int = Query(50, ge=1, le=200),
+    q: str = Query("", max_length=100),
+    desde: str = Query("", max_length=10),
+    hasta: str = Query("", max_length=10),
+):
+    """
+    Lista de contactos, del que escribio mas recientemente al mas viejo.
+
+    Sin filtros trae los ultimos `limite`. Con busqueda (q) o rango de fechas (desde /
+    hasta, dias AAAA-MM-DD en hora argentina) recorre TODOS los contactos guardados, no
+    solo los recientes: si no, un cliente que escribio hace dos meses nunca aparece.
+    """
     _verificar(request)
-    leads = await listar_leads(limite=limite)
+    palabras = _palabras_de(q)
+    if palabras or desde or hasta:
+        leads = []
+        for lead in await listar_leads(limite=1_000_000):
+            dia = _dia_argentino(lead.actualizado_en)
+            if (desde and dia < desde) or (hasta and dia > hasta):
+                continue
+            if palabras and not _coincide(lead, palabras):
+                continue
+            leads.append(lead)
+            if len(leads) >= MAX_RESULTADOS_BUSQUEDA:
+                break
+    else:
+        leads = await listar_leads(limite=limite)
     return [
         {
             "telefono": lead.telefono,
@@ -835,6 +912,22 @@ PAGINA = """<!doctype html>
   }
   .chats-scroll { overflow-y:auto; padding:8px; flex:1; min-height:0; }
 
+  /* ── Buscador de clientes ─────────────────────────────────────────────── */
+  .buscador { flex-shrink:0; position:relative; padding:10px 12px 0; }
+  .buscador input {
+    width:100%; box-sizing:border-box; border:1px solid var(--borde); border-radius:10px;
+    padding:8px 32px 8px 34px; font:inherit; font-size:13px;
+    background:var(--superficie); color:var(--texto);
+  }
+  .buscador input:focus { outline:none; border-color:var(--acento); }
+  .buscador input::-webkit-search-cancel-button { display:none; }
+  .buscador .lupa { position:absolute; left:23px; top:50%; transform:translateY(-25%); font-size:13px; opacity:.6; pointer-events:none; }
+  .buscador .borrar-busqueda {
+    display:none; position:absolute; right:18px; top:50%; transform:translateY(-25%);
+    border:none; background:none; color:var(--tenue); cursor:pointer; font-size:14px; padding:2px 6px;
+  }
+  .buscador.con-texto .borrar-busqueda { display:block; }
+
   /* ── Filtro por fecha ─────────────────────────────────────────────────── */
   .filtro-fecha {
     flex-shrink:0; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
@@ -1163,6 +1256,11 @@ PAGINA = """<!doctype html>
 
   <div class="panel-principal" id="panelPrincipal">
     <div class="lista-conversaciones" id="listaConversaciones">
+      <div class="buscador" id="buscador">
+        <span class="lupa">&#128269;</span>
+        <input type="search" id="inputBusqueda" placeholder="Buscar cliente por nombre o teléfono" autocomplete="off" aria-label="Buscar cliente">
+        <button type="button" class="borrar-busqueda" id="btnBorrarBusqueda" title="Borrar búsqueda">✕</button>
+      </div>
       <div class="filtro-fecha" id="filtroFecha">
         <button type="button" id="btnFiltroHoy">Hoy</button>
         <button type="button" id="btnFiltroAyer">Ayer</button>
@@ -1346,6 +1444,7 @@ const chatsScroll = $("chatsScroll");
 const filtroFechaEl = $("filtroFecha"), filtroDesde = $("filtroDesde"), filtroHasta = $("filtroHasta");
 const btnFiltroHoy = $("btnFiltroHoy"), btnFiltroAyer = $("btnFiltroAyer"), btnFiltro7d = $("btnFiltro7d");
 const btnFiltroLimpiar = $("btnFiltroLimpiar");
+const buscadorEl = $("buscador"), inputBusqueda = $("inputBusqueda"), btnBorrarBusqueda = $("btnBorrarBusqueda");
 const hiloConversacion = $("hiloConversacion"), tituloConv = $("tituloConv"), volver = $("volver");
 const controlBot = $("controlBot"), switchBot = $("switchBot"), estadoBot = $("estadoBot"), avisoBot = $("avisoBot");
 const btnResolverHeader = $("btnResolverHeader"), btnNombre = $("btnNombre");
@@ -1370,6 +1469,7 @@ let leadsPorTelefono = {};  // cache de la ultima lista de leads, para leer bot_
 let ultimosLeads = [];      // la ultima lista COMPLETA (sin filtrar) que trajo el servidor
 let filtroDesdeVal = "";    // filtro de fecha de la lista de chats: "" = sin filtro
 let filtroHastaVal = "";
+let textoBusqueda = "";     // lo escrito en el buscador ("" = sin buscar)
 let promptCargado = false;  // para no pisar lo que esta tipeando con cada polling de 4s
 
 const escapar = (t) => { const d = document.createElement("div"); d.textContent = t ?? ""; return d.innerHTML; };
@@ -1465,7 +1565,40 @@ function actualizarEstadoFiltro() {
   btnFiltroAyer.classList.toggle("activo", filtroDesdeVal === ayer && filtroHastaVal === ayer);
   btnFiltro7d.classList.toggle("activo", filtroDesdeVal === hace7 && filtroHastaVal === hoy);
   filtroFechaEl.classList.toggle("con-filtro", !!(filtroDesdeVal || filtroHastaVal));
-  pintarChats(ultimosLeads);  // re-pinta al toque con lo que ya esta en cache, sin esperar al polling
+  pintarChats(ultimosLeads);  // re-pinta al toque con lo que ya esta en cache...
+  refrescar();                // ...y le pide al servidor los de ese rango, aunque sean viejos
+}
+
+// ── Buscador de clientes ──────────────────────────────────────────────────
+// Busca en el servidor entre TODOS los contactos guardados (la lista normal trae
+// solo los 50 que escribieron ultimo). Espera a que deje de tipear para no pedir
+// una busqueda por cada letra.
+let esperaBusqueda = null;
+function actualizarBusqueda() {
+  buscadorEl.classList.toggle("con-texto", !!inputBusqueda.value);
+  clearTimeout(esperaBusqueda);
+  esperaBusqueda = setTimeout(() => {
+    const nuevo = inputBusqueda.value.trim();
+    if (nuevo === textoBusqueda) return;
+    textoBusqueda = nuevo;
+    refrescar();
+  }, 300);
+}
+inputBusqueda.addEventListener("input", actualizarBusqueda);
+inputBusqueda.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { inputBusqueda.value = ""; actualizarBusqueda(); }
+});
+btnBorrarBusqueda.addEventListener("click", () => {
+  inputBusqueda.value = ""; actualizarBusqueda(); inputBusqueda.focus();
+});
+
+function rutaLeads() {
+  const p = new URLSearchParams();
+  if (textoBusqueda) p.set("q", textoBusqueda);
+  if (filtroDesdeVal) p.set("desde", filtroDesdeVal);
+  if (filtroHastaVal) p.set("hasta", filtroHastaVal);
+  const qs = p.toString();
+  return "/panel/datos/leads" + (qs ? "?" + qs : "");
 }
 
 function setRangoFiltro(desde, hasta) {
@@ -1483,8 +1616,13 @@ filtroHasta.addEventListener("change", actualizarEstadoFiltro);
 
 function pintarChats(leads) {
   ultimosLeads = leads;
+  // El chat abierto puede no estar en la lista nueva (se abrio desde una busqueda y
+  // despues se borro la busqueda): se conservan sus datos para que el titulo siga
+  // mostrando el nombre y funcionen "Editar nombre" y el control del bot.
+  const abiertoPrevio = telActual && leadsPorTelefono[telActual];
   leadsPorTelefono = {};
   leads.forEach(l => { leadsPorTelefono[l.telefono] = l; });
+  if (abiertoPrevio && !leadsPorTelefono[telActual]) leadsPorTelefono[telActual] = abiertoPrevio;
 
   // El boton "Ya atendido" del header depende de si la charla ABIERTA esta escalada,
   // asi que se actualiza cada vez que llega una lista nueva (polling o accion local),
@@ -1498,7 +1636,10 @@ function pintarChats(leads) {
   const visibles = aplicarFiltroFecha(leads);
   contador.textContent = visibles.length + (visibles.length === 1 ? " chat" : " chats");
   if (!visibles.length) {
-    chatsScroll.innerHTML = leads.length
+    chatsScroll.innerHTML = textoBusqueda
+      ? '<p class="vacio"><span class="icono">&#128269;</span>No encontré ningún cliente con «' + escapar(textoBusqueda) + '»'
+        + (filtroDesdeVal || filtroHastaVal ? " en ese rango de fechas" : "") + '.</p>'
+      : leads.length || filtroDesdeVal || filtroHastaVal
       ? '<p class="vacio"><span class="icono">&#128197;</span>Nadie escribió en ese rango de fechas.</p>'
       : '<p class="vacio"><span class="icono">&#128172;</span>Todavía no escribió nadie.</p>';
     return;
@@ -2081,7 +2222,7 @@ function abrirChat(telefono) {
   cajaResponder.style.display = "flex";
   const lead = leadsPorTelefono[telefono];
   actualizarControlBot(lead ? lead.bot_activo !== false : true);
-  pintarChats(Object.values(leadsPorTelefono));  // repinta para resaltar el seleccionado
+  pintarChats(ultimosLeads);  // repinta para resaltar el seleccionado
   refrescar(true);
 }
 
@@ -2323,12 +2464,16 @@ async function refrescar(forzarAbajo) {
 
     // La lista de chats se mantiene al dia siempre: en desktop queda visible al
     // lado del hilo, y en mobile es la pantalla de cuando no hay chat abierto.
+    const ruta = rutaLeads();
     const [leads, bs] = await Promise.all([
-      pedir("/panel/datos/leads"),
+      pedir(ruta),
       pedir("/panel/datos/borradores").catch(() => []),
     ]);
     globo.textContent = bs.length; globo.style.display = bs.length ? "inline-block" : "none";
-    const firmaLista = JSON.stringify(leads.map(l => l.telefono + l.actualizado_en + l.escalado + l.bot_activo + l.nombre + l.cliente));
+    // Si mientras tanto cambio la busqueda o el filtro, esta respuesta ya no sirve:
+    // la que corresponde viene en camino y no hay que pisarla con la vieja.
+    if (ruta !== rutaLeads()) return;
+    const firmaLista = ruta + JSON.stringify(leads.map(l => l.telefono + l.actualizado_en + l.escalado + l.bot_activo + l.nombre + l.cliente));
     if (firmaLista !== ultimaFirmaLista) { pintarChats(leads); ultimaFirmaLista = firmaLista; }
 
     if (vista === "conversacion" && telActual) {
