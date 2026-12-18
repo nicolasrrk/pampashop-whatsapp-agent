@@ -312,7 +312,7 @@ _HERRAMIENTAS = {
     "comparar_con_fotos_del_catalogo": lambda i: comparar_con_fotos_del_catalogo(i["consultas"]),
     "consultar_guia_talles": lambda i: consultar_guia_talles(i["marca"]),
     "obtener_detalle_producto": lambda i: obtener_detalle_producto(i["product_id"]),
-    "consultar_pedido": lambda i: consultar_pedido(i["numero_pedido"]),
+    "consultar_pedido": lambda i: consultar_pedido(i["numero_pedido"], i.get("_telefono", "")),
 }
 
 
@@ -937,7 +937,12 @@ async def generar_respuesta(
 
                 # tc.input ya llega como dict: a diferencia del formato estilo OpenAI,
                 # Claude no manda los argumentos como un string JSON para parsear.
-                resultado = await _ejecutar_herramienta(tc.name, tc.input, cache_herramientas)
+                entrada = tc.input
+                if tc.name == "consultar_pedido":
+                    # El telefono lo pone el backend, nunca el modelo: decide si se le
+                    # pueden mostrar los datos de envio del pedido (ver consultar_pedido).
+                    entrada = {**tc.input, "_telefono": telefono}
+                resultado = await _ejecutar_herramienta(tc.name, entrada, cache_herramientas)
                 resultados.append({"type": "tool_result", "tool_use_id": tc.id, "content": resultado})
             mensajes.append({"role": "user", "content": resultados})
 

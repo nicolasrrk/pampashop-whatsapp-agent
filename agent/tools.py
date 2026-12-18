@@ -689,10 +689,16 @@ async def obtener_detalle_producto(product_id: str) -> str:
     return "\n".join(partes)
 
 
-async def consultar_pedido(numero_pedido: str) -> str:
+async def consultar_pedido(numero_pedido: str, telefono: str = "") -> str:
     """
     Busca un pedido por su numero (el que ve el cliente, no el id interno) y devuelve
     su estado de pago y de envio.
+
+    Si quien pregunta (telefono, que pone el backend y no el modelo) es uno de los
+    telefonos del pedido, suma los datos de envio tal como los cargo el cliente al
+    comprar: sirve para aclarar reclamos del tipo "ustedes pusieron mal el codigo
+    postal". A cualquier otro numero no se le muestran: con saber un numero de pedido
+    no alcanza para ver la direccion de otra persona.
     """
     if not TIENDANUBE_STORE_ID or not TIENDANUBE_ACCESS_TOKEN:
         return "No puedo consultar pedidos ahora mismo: falta la conexion con Tienda Nube."
@@ -752,7 +758,47 @@ async def consultar_pedido(numero_pedido: str) -> str:
         f"estado general: {pedido.get('status', '-')}"
     ]
     lineas.extend(_lineas_de_envio(pedido))
+    lineas.append(_datos_de_envio(pedido, telefono))
     return "\n".join(lineas)
+
+
+def _datos_de_envio(pedido: dict, telefono: str) -> str:
+    """La direccion de envio que cargo el cliente, solo si el que pregunta es del pedido."""
+    from agent import clientes  # import tardio: clientes importa de este modulo
+
+    tipos = {
+        ((f.get("shipping") or {}).get("type") or "").lower()
+        for f in pedido.get("fulfillments") or []
+    }
+    if tipos == {"pickup"}:
+        return "Datos de envio: es retiro por el local, no hay direccion de envio."
+
+    propio = clientes.normalizar_telefono(telefono)
+    if not propio or propio not in clientes._telefonos_del_pedido(pedido):
+        return (
+            "Datos de envio: NO se muestran, porque este WhatsApp no es el telefono cargado "
+            "en el pedido. No des ni confirmes datos de envio de este pedido; si hay un "
+            "problema con la direccion, deriva."
+        )
+
+    d = pedido.get("shipping_address") or {}
+    calle = " ".join(str(x).strip() for x in (d.get("address"), d.get("number")) if x and str(x).strip())
+    campos = [
+        ("Nombre", d.get("name")),
+        ("Direccion", calle),
+        ("Piso/depto", d.get("floor")),
+        ("Barrio/localidad", d.get("locality")),
+        ("Ciudad", d.get("city")),
+        ("Provincia", d.get("province")),
+        ("Codigo postal", d.get("zipcode")),
+    ]
+    texto = " | ".join(f"{k}: {str(v).strip()}" for k, v in campos if v and str(v).strip())
+    if not texto:
+        return "Datos de envio: el pedido no tiene direccion de envio cargada."
+    return (
+        "Datos de envio tal como los cargo el cliente al hacer la compra (el WhatsApp que "
+        f"escribe es el del pedido): {texto}"
+    )
 
 
 _ESTADOS_FULFILLMENT = {
